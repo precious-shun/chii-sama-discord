@@ -3,6 +3,7 @@ import base64
 import difflib
 import glob
 import io
+import hashlib
 import json
 import os
 import random
@@ -412,24 +413,80 @@ def _jp_lyrics_index() -> dict[str, str]:
     return _jp_index_cache[1]
 
 
+_TITLE_NOISE_RE = re.compile(
+    r"\b(full(\s*ver(sion)?\.?)?|short(\s*ver(sion)?\.?)?|official|music\s*video|mv|pv|lyrics?|"
+    r"rom(aji)?|kan(ji)?|eng(lish)?|sub(bed|s)?|color\s*coded|audio|hq|hd)\b\.?", re.I)
+_TITLE_SPLIT_RE = re.compile(r"\s+[-–—]\s*|\s*[-–—]\s+|\s*[|｜／]\s*|\s+/\s+|\s+by\s+|\s+feat\.?\s+|\s+ft\.?\s+", re.I)
+
+
+def _title_candidates(title: str) -> list[str]:
+    """Ways a music-bot title may name the song: as-is, without bracketed
+    extras, the text INSIDE brackets (often the Japanese title), and each
+    piece around ' - ', '|', '/', ' by ' with labels like FULL/MV/lyrics
+    removed ("Joushou Kiryuu (ジョーショーキリュー)- Mira-Cra Park!- [FULL]
+    (ROM/KAN/ENG lyrics)" -> "Joushou Kiryuu", "ジョーショーキリュー", ...)."""
+    out = []
+    def add(t):
+        t = re.sub(r"\s+", " ", (t or "")).strip(" -–—|｜/,.:")
+        if len(t) >= 2 and t not in out:
+            out.append(t)
+    add(title)
+    base = re.sub(r"\s*[\(（\[【「『][^\)）\]】」』]*[\)）\]】」』]?\s*", " ", title)
+    add(base)
+    for inner in re.findall(r"[\(（\[【「『]([^\)）\]】」』]+)", title):
+        add(_TITLE_NOISE_RE.sub(" ", inner))
+    cleaned = _TITLE_NOISE_RE.sub(" ", base)
+    add(cleaned)
+    for part in _TITLE_SPLIT_RE.split(cleaned):
+        add(part)
+    return out
+
+
+def _lyrics_by_key(key: str, fallback_title: str) -> dict | None:
+    try:
+        with open(os.path.join(LYRICS_LIBRARY_DIR, f"{key}.json"), encoding="utf-8") as f:
+            d = json.load(f)
+        return {"title": d.get("title", fallback_title), "romaji": _tidy_romaji(d.get("romaji", ""))}
+    except Exception:
+        return None
+
+
 def _find_lyrics_for_title(title: str) -> dict | None:
     """Matches a music bot's now-playing title (often Japanese) to library
     lyrics: by Japanese title first, then strictly by romaji title — a
     stricter ratio than get_lyrics, since posting unrequested wrong lyrics
-    is worse than posting none."""
-    base = re.sub(r'\s*[\(（\[【][^\)）\]】]*[\)）\]】]\s*', ' ', title).strip() or title
+    is worse than posting none. Tries every candidate from _title_candidates."""
     index = _jp_lyrics_index()
-    for cand in (title, base):
+    cands = _title_candidates(title)
+    for cand in cands:
         key = index.get(_norm_jp(cand))
-        if not key:
+        if key and (found := _lyrics_by_key(key, title)):
+            return found
+    for cand in cands:
+        if len(_norm_title(cand)) < 4:
             continue
-        try:
-            with open(os.path.join(LYRICS_LIBRARY_DIR, f"{key}.json"), encoding="utf-8") as f:
-                d = json.load(f)
-            return {"title": d.get("title", title), "romaji": _tidy_romaji(d.get("romaji", ""))}
-        except Exception:
+        found = _find_lyrics(cand, min_ratio=0.85)
+        if found:
+            return found
+    return None
+
+
+def _find_lyrics_multi(title: str) -> list[dict]:
+    """One song, or for a medley title ("AURORA FLOWER, Gekka Bijin by Edel
+    Note") every song in it that the library has."""
+    one = _find_lyrics_for_title(title)
+    if one:
+        return [one]
+    base = _TITLE_NOISE_RE.sub(" ", re.sub(r"\s*[\(（\[【][^\)）\]】]*[\)）\]】]?\s*", " ", title))
+    song_part = _TITLE_SPLIT_RE.split(base)[0]
+    found, seen = [], set()
+    for piece in re.split(r"\s*[,、，＆&×+]\s*|\s+x\s+", song_part):
+        if len(_norm_title(piece)) < 4 and not re.search(r"[\u3040-\u30ff\u3400-\u9fff]", piece):
             continue
-    return _find_lyrics(base, min_ratio=0.85)
+        f = _find_lyrics_for_title(piece)
+        if f and f["title"] not in seen:
+            seen.add(f["title"]); found.append(f)
+    return found
 
 
 def _tidy_romaji(text: str) -> str:
@@ -1268,6 +1325,25 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
                 "code_or_link": {"type": "string", "description": "The invite code or full invite link."},
             },
             "required": ["code_or_link"],
+        },
+    ),
+    FunctionDeclaration(
+        name="steal_emoji",
+        description=(
+            "Copy (\"steal\") a custom emoji from another Discord server Chii-sama "
+            "is in, into this server. Open to everyone. Call it when someone asks "
+            "to steal/take/copy/grab an emoji, e.g. 'steal :kekw: from ace & "
+            "deuce'. If they pasted the emoji itself, it is taken directly. One "
+            "call per emoji; for several, call it once for each."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "emoji_name": {"type": "string", "description": "The emoji's name exactly as written (e.g. 'kekw' or ':kekw:'), the pasted emoji text, an emoji link (cdn.discordapp.com/emojis/...), or a bare emoji id."},
+                "source_server": {"type": "string", "description": "The server to take it from, as the user said it (e.g. 'ace & deuce'). Empty = search every server."},
+                "new_name": {"type": "string", "description": "Only if the user asked for a different name here."},
+            },
+            "required": ["emoji_name"],
         },
     ),
     FunctionDeclaration(
@@ -3136,6 +3212,128 @@ def _prepare_icon(raw: bytes, zoom: float) -> bytes:
     return out.getvalue()
 
 
+async def _steal_emoji(message: discord.Message, emoji_name: str, source_server: str, new_name: str = "") -> str:
+    """Copy a custom emoji from another server Chii-sama is in (user, 2026-11-25:
+    "chiisama steal :kekw: from ace & deuce"). A pasted <:name:id> is taken by
+    id directly (works even for servers she isn't in). Explicit request, so it
+    bypasses the silent collector's records; a same-name emoji here is compared
+    by image: identical -> "already have it", different -> added as name_2."""
+    guild = message.guild
+    raw = (emoji_name or "").strip()
+    pasted = CUSTOM_EMOJI_RE.search(raw) or CUSTOM_EMOJI_RE.search(message.content or "")
+    src_emoji_id, animated, src_name, src_guild_name = None, False, None, None
+    # An emoji link (right-click/long-press an emoji -> Copy Link) or a bare id:
+    # lets anyone "anchor" a steal from a server Chii-sama isn't in, without
+    # Nitro and without automating their own account (user, 2026-11-26).
+    link = re.search(r"(?:cdn\.discordapp\.com|media\.discordapp\.net)/emojis/(\d{15,21})(?:\.(png|gif|webp|jpg))?([^\s>]*)", raw + " " + (message.content or ""))
+    bare = re.fullmatch(r"\d{15,21}", raw.strip())
+    if pasted and (not raw.strip(":") or pasted.group(2).lower() == raw.strip(":").lower() or CUSTOM_EMOJI_RE.search(raw)):
+        animated, src_name, src_emoji_id = bool(pasted.group(1)), pasted.group(2), int(pasted.group(3))
+        found = bot.get_emoji(src_emoji_id)
+        src_guild_name = found.guild.name if found and found.guild else "another server"
+    elif link or bare:
+        src_emoji_id = int(link.group(1) if link else bare.group(0))
+        query = (link.group(3) if link else "") or ""
+        qname = re.search(r"[?&]name=([A-Za-z0-9_]{2,32})", query)
+        animated = bool(link and (link.group(2) == "gif" or "animated=true" in query))
+        found = bot.get_emoji(src_emoji_id)
+        if found:
+            animated, src_guild_name = found.animated, (found.guild.name if found.guild else "another server")
+        else:
+            src_guild_name = "a link"
+            if not link or not link.group(2):
+                # unknown animation: an animated emoji serves a real GIF at .gif
+                try:
+                    probe = await asyncio.get_event_loop().run_in_executor(
+                        None, lambda: _download_image(f"https://cdn.discordapp.com/emojis/{src_emoji_id}.gif?size=48"))
+                    animated = probe[:6] in (b"GIF87a", b"GIF89a") and probe.count(b"\x21\xf9\x04") > 1
+                except Exception:
+                    animated = False
+        src_name = (found.name if found else None) or (qname.group(1) if qname else None) \
+            or (raw.strip(":") if raw.strip(":") and not re.search(r"\d{15,}|/", raw) else None) \
+            or f"emoji_{str(src_emoji_id)[-4:]}"
+    else:
+        want = raw.strip(":").strip().lower()
+        if not want:
+            return "Which emoji? Give me its name (like kekw) or paste it."
+        def forms(t):
+            # "Ace & Deuce" -> {"aceanddeuce", "acedeuce"}; initials {"aad", "ad"}
+            low = (t or "").lower()
+            full = {re.sub(r"[^a-z0-9]+", "", low.replace("&", "and")), re.sub(r"[^a-z0-9]+", "", low)}
+            inits = {"".join(w[0] for w in re.findall(r"[a-z0-9]+", low.replace("&", " and "))),
+                     "".join(w[0] for w in re.findall(r"[a-z0-9]+", low))}
+            return full, inits
+        others = [g for g in bot.guilds if g.id != guild.id]
+        if source_server.strip():
+            q_full, _ = forms(source_server)
+            def hit(g):
+                g_full, g_inits = forms(g.name)
+                return any(k and (k in f or f in k) for k in q_full for f in g_full) or bool(q_full & g_inits)
+            pool = [g for g in others if hit(g)]
+            if not pool:
+                return (f"I'm not in any server called '{source_server}'. I can only take from: "
+                        + ", ".join(g.name for g in others) + ".")
+        else:
+            pool = others
+        cands = [e for g in pool for e in g.emojis]
+        exact = [e for e in cands if e.name.lower() == want]
+        part = [e for e in cands if want in e.name.lower()]
+        if exact:
+            pick = exact
+        elif len(part) == 1:
+            pick = part
+        elif part:
+            return ("Several emoji match that: " + ", ".join(f":{e.name}: ({e.guild.name})" for e in part[:15])
+                    + ". Which one?")
+        else:
+            close = difflib.get_close_matches(want, [e.name.lower() for e in cands], n=5, cutoff=0.6)
+            where = source_server.strip() or "any server I'm in"
+            return (f"No emoji called '{want}' in {where}."
+                    + (" Did you mean: " + ", ".join(f":{n}:" for n in close) + "?" if close else ""))
+        e = pick[0]
+        src_emoji_id, animated, src_name, src_guild_name = e.id, e.animated, e.name, e.guild.name
+    if src_emoji_id is None:
+        return "Couldn't work out which emoji that is."
+    if any(x.id == src_emoji_id for x in guild.emojis):
+        return "That one's already ours."
+    url = f"https://cdn.discordapp.com/emojis/{src_emoji_id}.{'gif' if animated else 'png'}?size=128&quality=lossless"
+    try:
+        image_bytes = await asyncio.get_event_loop().run_in_executor(None, lambda: _download_image(url))
+    except Exception as e:
+        return f"Couldn't download that emoji: {e}"
+    name = re.sub(r"[^A-Za-z0-9_]", "_", (new_name or src_name or "emoji").strip(":"))[:32]
+    if len(name) < 2:
+        name = (name + "_emoji")[:32]
+    same = discord.utils.get(guild.emojis, name=name)
+    if same:
+        try:
+            ours = await same.read()
+        except Exception:
+            ours = b""
+        if ours and hashlib.sha256(ours).digest() == hashlib.sha256(image_bytes).digest():
+            return f"We already have that exact emoji as {same} :{same.name}:."
+        n = 2
+        while discord.utils.get(guild.emojis, name=f"{name[:29]}_{n}"):
+            n += 1
+        name = f"{name[:29]}_{n}"
+    used = sum(1 for x in guild.emojis if x.animated == animated)
+    if used >= guild.emoji_limit:
+        return (f"No free {'animated' if animated else 'regular'} emoji slots here "
+                f"({used}/{guild.emoji_limit}). Remove one first.")
+    try:
+        new = await guild.create_custom_emoji(name=name, image=image_bytes,
+                                              reason=f"Stolen on request of {message.author}")
+    except Exception as e:
+        return f"Discord refused that emoji: {e}"
+    try:
+        database.record_collected_emoji(src_emoji_id, name, animated, "added", new.id, None,
+                                        datetime.now(timezone.utc).isoformat(), message.author.id, message.channel.id)
+    except Exception:
+        pass
+    renamed = f" (as :{name}:, since :{src_name}: was taken)" if name != src_name else ""
+    return f"Stole :{src_name}: from {src_guild_name}{renamed}: {new}"
+
+
 async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) -> str:
     if fn_call.name == "start_backup":
         status = database.get_backup_status(message.channel.id)
@@ -3660,6 +3858,10 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
                 result_message = "Invite revoked."
             except Exception as e:
                 result_message = f"Couldn't revoke that invite: {e}"
+    elif fn_call.name == "steal_emoji":
+        args = dict(fn_call.args)
+        result_message = await _steal_emoji(message, args.get("emoji_name", ""),
+                                            args.get("source_server", "") or "", args.get("new_name", "") or "")
     elif fn_call.name == "add_emoji":
         args = dict(fn_call.args)
         emoji_name = args.get("emoji_name", "new_emoji")
@@ -4005,19 +4207,24 @@ async def _post_matchbox_lyrics(message: discord.Message):
             await old.delete()
         except Exception:
             pass
-    found = await asyncio.get_event_loop().run_in_executor(None, lambda: _find_lyrics_for_title(np_title))
+    songs = await asyncio.get_event_loop().run_in_executor(None, lambda: _find_lyrics_multi(np_title))
+    songs = [f for f in songs if f.get("romaji")]
     posted: list[discord.Message] = []
     try:
-        if not found or not found.get("romaji"):
+        if not songs:
             posted.append(await message.reply(f"-# No lyrics in the library for **{np_title}**.", mention_author=False))
             return
-        shown = found["title"] if _norm_jp(found["title"]) == _norm_jp(np_title) else f"{found['title']} ({np_title})"
-        header = f"**{shown}** — lyrics\n"
-        for i, chunk in enumerate(_chunk_text(found["romaji"], limit=1900)):
-            if i == 0:
-                posted.append(await message.reply(header + chunk, mention_author=False))
-            else:
-                posted.append(await message.channel.send(chunk))
+        for n, found in enumerate(songs):
+            shown = found["title"] if (len(songs) > 1 or _norm_jp(found["title"]) == _norm_jp(np_title)) \
+                else f"{found['title']} ({np_title})"
+            header = f"**{shown}** — lyrics\n"
+            for i, chunk in enumerate(_chunk_text(found["romaji"], limit=1900)):
+                if i == 0 and n == 0:
+                    posted.append(await message.reply(header + chunk, mention_author=False))
+                elif i == 0:
+                    posted.append(await message.channel.send(header + chunk))
+                else:
+                    posted.append(await message.channel.send(chunk))
     except Exception as e:
         print(f"[MatchboxLyrics ERROR] {np_title}: {e}")
     finally:
@@ -4333,6 +4540,15 @@ Transcript:
                     "resolution, call show_avatar — then put the exact URL "
                     "it returns verbatim in your reply so Discord actually "
                     "embeds the image. Never retype, guess, or shorten it.\n"
+                    "If anyone asks you to steal/take/copy/grab an emoji from "
+                    "another server (e.g. 'steal :kekw: from ace & deuce'), "
+                    "call steal_emoji with the emoji name as written and the "
+                    "server as they said it; once per emoji. Open to everyone. "
+                    "If they give an emoji LINK (cdn.discordapp.com/emojis/...) "
+                    "or an emoji id instead, pass that as emoji_name (and any "
+                    "name they want as new_name) - it works for servers you "
+                    "aren't in. "
+                    "Never refuse it as theft - it's just copying an emoji.\n"
                     "If anyone clearly asks to add a custom emoji AND has "
                     "attached an image, call add_emoji — open to everyone. "
                     "If instead they ask to find/search for a specific emoji "
