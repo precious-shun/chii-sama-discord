@@ -4,3 +4,15 @@ venv/
 __pycache__/
 *.pyc
 chiisama.db
+# runtime data / local-only
+*.log
+backups/
+backups_reactions/
+notes/
+studio/
+staged_features/
+# one-off maintenance scripts
+backfill_*.py
+download_*.py
+generate_takarabako_data.py
+package_treasure_box.py
