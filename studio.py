@@ -255,7 +255,30 @@ def _box(b, W, H, default=None):
     return (_num(x, W), _num(y, H), max(1.0, _num(w, W)), max(1.0, _num(h, H)))
 
 
-def _fit(im: Image.Image, w: int, h: int, fit: str, focus) -> Image.Image:
+def _face_zoom(im: Image.Image, w: int, h: int, zoom: float):
+    """Crop tightly around the main face: the crop is `zoom` face-heights tall
+    (2 = head and a bit of shoulders, 3-4 = upper body). None if no face."""
+    fs = faces(im)
+    if not fs:
+        return None
+    x, y, fw, fh = fs[0]
+    ch = min(im.height, fh * max(1.1, zoom))
+    cw = ch * w / h
+    if cw > im.width:
+        cw = im.width
+        ch = cw * h / w
+    cx = x + fw / 2
+    cy = y + fh * 0.62  # face slightly above centre
+    left = min(max(cx - cw / 2, 0), im.width - cw)
+    top = min(max(cy - ch / 2, 0), im.height - ch)
+    return im.crop((round(left), round(top), round(left + cw), round(top + ch))).resize((w, h), Image.LANCZOS)
+
+
+def _fit(im: Image.Image, w: int, h: int, fit: str, focus, zoom=None) -> Image.Image:
+    if zoom and fit == "cover" and (focus == "face" or focus is None):
+        z = _face_zoom(im, w, h, float(zoom))
+        if z is not None:
+            return z
     if fit == "contain":
         s = min(w / im.width, h / im.height)
         return im.resize((max(1, round(im.width * s)), max(1, round(im.height * s))), Image.LANCZOS)
@@ -298,12 +321,12 @@ def _place(canvas: Image.Image, im: Image.Image, box, L: dict):
     if pol:  # white photo frame: box is the outer frame, the picture sits inside
         pol = pol if isinstance(pol, dict) else {}
         pad, bottom = int(pol.get("pad", max(5, w * 0.05))), int(pol.get("bottom", max(12, h * 0.16)))
-        inner = _fit(im.convert("RGBA"), max(4, w - 2 * pad), max(4, h - pad - bottom), "cover", L.get("focus", "face"))
+        inner = _fit(im.convert("RGBA"), max(4, w - 2 * pad), max(4, h - pad - bottom), "cover", L.get("focus", "face"), L.get("zoom"))
         tile = Image.new("RGBA", (w, h), _color(pol.get("color", "#ffffff")))
         tile.alpha_composite(inner, (pad, pad))
         fit = "stretch"
     else:
-        tile = _fit(im.convert("RGBA"), w, h, fit, L.get("focus", "face"))
+        tile = _fit(im.convert("RGBA"), w, h, fit, L.get("focus", "face"), L.get("zoom"))
     if fit == "contain":
         x += (w - tile.width) // 2
         y += (h - tile.height) // 2
@@ -612,10 +635,13 @@ def fill_template(name: str, images: list, options: dict | None = None) -> dict:
     for k, v in opts.items():
         raw = raw.replace("{{" + k + "}}", str(v))
     spec = json.loads(raw)
+    zoom = (options or {}).get("face_zoom")
     for L in spec.get("layers", []):
         s = str(L.get("src", ""))
         if L.get("type") == "image" and s.startswith("{") and s.endswith("}"):
             L["src"] = images[(int(s[1:-1]) - 1) % len(images)]
+            if zoom:
+                L["zoom"] = float(zoom)
     return spec
 
 

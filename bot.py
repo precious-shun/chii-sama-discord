@@ -305,6 +305,128 @@ def _image_search(query: str, max_results: int = 5) -> str:
         return f"Image search failed: {e}"
 
 
+# ---- gather pictures from any web page ------------------------------------
+from html.parser import HTMLParser as _HTMLParser
+
+_SKIP_IMG = re.compile(r"(icon|logo|sprite|favicon|avatar|emoji|badge|spinner|loading|pixel|blank|1x1)", re.I)
+_IMG_URL = re.compile(r"\.(png|jpe?g|webp|gif|avif)(\?|#|$)", re.I)
+
+
+class _PageScan(_HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.imgs: list[tuple[str, str]] = []   # (url, alt/title)
+        self.links: list[tuple[str, str]] = []  # (href, text)
+        self._a = None
+
+    def handle_starttag(self, tag, attrs):
+        a = {k: (v or "") for k, v in attrs}
+        if tag in ("img", "source"):
+            alt = a.get("alt") or a.get("title") or ""
+            for key in ("data-src", "data-original", "data-lazy-src", "src"):
+                if a.get(key) and not a[key].startswith("data:"):
+                    self.imgs.append((a[key], alt))
+                    break
+            ss = a.get("srcset") or a.get("data-srcset")
+            if ss:
+                best = ss.split(",")[-1].strip().split(" ")[0]
+                if best:
+                    self.imgs.append((best, alt))
+        elif tag == "meta" and a.get("property") in ("og:image", "twitter:image") and a.get("content"):
+            self.imgs.append((a["content"], "page preview"))
+        elif tag == "a" and a.get("href"):
+            self._a = [a["href"], a.get("title", "")]
+            if _IMG_URL.search(a["href"]):
+                self.imgs.append((a["href"], a.get("title", "")))
+
+    def handle_data(self, data):
+        if self._a is not None and data.strip():
+            self._a[1] = (self._a[1] + " " + data.strip()).strip()[:80]
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self._a is not None:
+            self.links.append((self._a[0], self._a[1]))
+            self._a = None
+
+
+def _gather_images(channel_id, page_url: str, keyword: str = "", limit: int = 30) -> str:
+    """Collect the pictures on any web page (optionally only ones whose URL /
+    alt text mentions the keyword), shelve them, and list follow-able links."""
+    page_url = (page_url or "").strip()
+    if not re.match(r"https?://", page_url):
+        return "Give me a full page URL (https://...). Use web_search first if you only know the site's name."
+    limit = max(1, min(60, int(limit or 30)))
+    html_text, imgs, links, note = "", [], [], ""
+    try:
+        req = urllib.request.Request(page_url, headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36",
+            "Accept-Language": "en,ja;q=0.8"})
+        with urllib.request.urlopen(req, timeout=25) as r:
+            html_text = r.read(6_000_000).decode("utf-8", "replace")
+    except Exception as e:
+        note = f"(direct fetch failed: {e}; used a page reader instead) "
+    if html_text:
+        p = _PageScan()
+        try:
+            p.feed(html_text)
+        except Exception:
+            pass
+        imgs, links = p.imgs, p.links
+    if len(imgs) < 3 and TAVILY_API_KEY:  # JS-built or blocked page: let Tavily render it
+        try:
+            payload = json.dumps({"api_key": TAVILY_API_KEY, "urls": [page_url],
+                                  "extract_depth": "advanced", "include_images": True}).encode()
+            req = urllib.request.Request("https://api.tavily.com/extract", data=payload,
+                                         headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=40) as r:
+                res = (json.loads(r.read()).get("results") or [{}])[0]
+            imgs += [(u, "") for u in res.get("images") or []]
+            for m in re.finditer(r"\[([^\]]{0,80})\]\((https?://[^)\s]+)\)", res.get("raw_content") or ""):
+                (imgs if _IMG_URL.search(m.group(2)) else links).append((m.group(2), m.group(1)) if not _IMG_URL.search(m.group(2)) else (m.group(2), m.group(1)))
+        except Exception as e:
+            note += f"(page reader failed too: {e}) "
+    words = [w for w in re.split(r"[\s,]+", (keyword or "").lower()) if w]
+
+    def norm(s):
+        return re.sub(r"[-_%20+./]", " ", urllib.parse.unquote(s).lower())
+
+    seen, picked, all_ok = set(), [], 0
+    for u, alt in imgs:
+        u = urllib.parse.urljoin(page_url, u.strip())
+        if not u.startswith("http") or u in seen or _SKIP_IMG.search(u.rsplit("/", 1)[-1]) or u.lower().endswith(".svg"):
+            continue
+        seen.add(u)
+        all_ok += 1
+        hay = norm(u) + " " + alt.lower()
+        if words and not all(w in hay for w in words):
+            continue
+        picked.append((u, alt))
+    if not picked:
+        return (note + f"Found {all_ok} pictures on that page but none matching '{keyword}'." if words and all_ok
+                else note + "Couldn't find any pictures on that page.") + _link_hint(page_url, links, words)
+    out = []
+    for u, alt in picked[:limit]:
+        sid = studio.add(channel_id, url=u, source=urllib.parse.urlparse(page_url).netloc, note=alt[:120])
+        out.append(f"- {sid}: {alt[:90] or u.rsplit('/', 1)[-1][:90]}")
+    more = f" ({len(picked) - limit} more matched; raise limit or narrow the keyword)" if len(picked) > limit else ""
+    return (note + f"Shelved {min(limit, len(picked))} of {len(picked)} matching pictures from that page{more} "
+            "(not checked yet: inspect_images them before using):\n" + "\n".join(out)
+            + _link_hint(page_url, links, words))
+
+
+def _link_hint(page_url, links, words) -> str:
+    seen, keep = set(), []
+    for href, text in links:
+        u = urllib.parse.urljoin(page_url, href)
+        if not u.startswith("http") or u in seen or u.split("#")[0] == page_url.split("#")[0]:
+            continue
+        seen.add(u)
+        hay = (urllib.parse.unquote(u) + " " + text).lower()
+        if (words and any(w in hay for w in words)) or re.search(r"\b(next|page=|more|次へ)\b", hay):
+            keep.append(f"  {text[:50] or '(link)'}: {u}")
+    return ("\nLinks on that page you could follow with gather_images:\n" + "\n".join(keep[:15])) if keep else ""
+
+
 _recent_reaction_gifs: list = []
 # Unrequested GIFs: only when someone is talking to her directly (name, @mention,
 # reply to her; not the 60 s follow-up), never in a turn where she did a server
@@ -314,7 +436,7 @@ _GIF_ASK_RE = re.compile(r"\bgifs?\b|\breact(ion)?s?\b|リアクション", re.I
 _last_auto_gif: dict[int, float] = {}
 _gif_turn: dict[int, dict] = {}  # message id -> {"addressed", "actions"} for the current reply
 _GIF_QUIET_TOOLS = {  # read-only / chatty tools that don't count as a server action
-    "send_reaction_gif", "web_search", "search_image", "read_link", "read_artifact", "show_avatar",
+    "send_reaction_gif", "web_search", "search_image", "gather_images", "read_link", "read_artifact", "show_avatar",
     "search_server_history", "find_image_in_history", "get_lyrics", "list_lovelive_concerts", "search_lovelive_site",
     "search_emoji_site", "see", "resolve_member_mention", "list_images", "inspect_images",
     "compose_image", "generate_art", "post_image", "use_template", "save_knowledge",
@@ -1825,7 +1947,7 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
             "properties": {
                 "name": {"type": "string", "description": "Template name, or 'list'."},
                 "images": {"type": "array", "items": {"type": "string"}, "description": "Shelf ids (img3, img7, ...) in slot order, biggest frames first."},
-                "options": {"type": "string", "description": "Optional JSON object overriding template options, e.g. {\"sun\": \"#F7A8B8\", \"title1\": \"Egao no\"}."},
+                "options": {"type": "string", "description": "Optional JSON object overriding template options, e.g. {\"sun\": \"#F7A8B8\", \"title1\": \"Egao no\"}. Add \"face_zoom\": 2.5 to crop every photo tight on the character's face (2 = head, 3-4 = upper body; photos with no detected face keep the normal crop, so prefer solo shots)."},
                 "post": {"type": "boolean", "description": "Post the finished image (default true)."},
             },
             "required": ["name"],
@@ -1854,6 +1976,29 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
             "type": "object",
             "properties": {"id": {"type": "string", "description": "Shelf id like img4."}},
             "required": ["id"],
+        },
+    ),
+    FunctionDeclaration(
+        name="gather_images",
+        description=(
+            "Collect the pictures from ANY web page someone points you to (a "
+            "card database like idol.st, a wiki gallery, zerochan, an official "
+            "site, a news post...), optionally only ones matching a keyword "
+            "(e.g. 'kaho'). They go on your studio shelf as img ids, and the "
+            "result also lists the page's matching links (detail pages, next "
+            "page) that you can gather from next. If you only know the site's "
+            "name, web_search for the right page URL first. Better than "
+            "search_image when someone names a site or you need many distinct "
+            "pictures of one character. Always inspect_images before using them."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Full page URL to collect pictures from."},
+                "keyword": {"type": "string", "description": "Only pictures whose file name / alt text contains all these words (e.g. 'kaho'). Empty = all."},
+                "limit": {"type": "integer", "description": "Max pictures to shelve (default 30, max 60)."},
+            },
+            "required": ["url"],
         },
     ),
     FunctionDeclaration(
@@ -4588,6 +4733,11 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
             result_message = _pick_reaction_gif(mood, args.get("series") or "")
             if not asked and "https://" in result_message:
                 _last_auto_gif[message.channel.id] = time.time()
+    elif fn_call.name == "gather_images":
+        args = dict(fn_call.args)
+        result_message = await asyncio.get_event_loop().run_in_executor(
+            None, lambda: _gather_images(message.channel.id, str(args.get("url") or ""),
+                                         str(args.get("keyword") or ""), args.get("limit") or 30))
     elif fn_call.name == "show_avatar":
         args = dict(fn_call.args)
         target = (args.get("target") or "").strip().lower()
@@ -5523,7 +5673,7 @@ Transcript:
                 current_response = response
                 had_tool_call = False
                 final_text = ""
-                for _ in range(8):  # design chains: search x2, inspect, compose, fixes
+                for _ in range(16):  # design chains: several searches, inspect, compose/template, fixes
                     current_fn_call = _get_function_call(current_response)
                     if not current_fn_call:
                         final_text = _get_response_text(current_response).strip()
@@ -5559,6 +5709,21 @@ Transcript:
                         break
                 else:
                     final_text = _get_response_text(current_response).strip()
+                    if not final_text:
+                        # out of steps while still calling tools: make her say where she got to
+                        print("[tool] step limit reached; asking for a wrap-up reply", flush=True)
+                        conversation_contents.append({"role": "user", "parts": [
+                            "(System: you've used all your tool steps for this message. Do NOT call any more "
+                            "tools. Reply to them now, in character: what you did, what you found or made, "
+                            "and what's left, so they can ask you to continue.)"]})
+                        try:
+                            wrap = await generate_with_tools(conversation_contents, tools=[CHIISAMA_TOOLS])
+                            final_text = _get_response_text(wrap).strip()
+                        except Exception as e:
+                            print(f"[tool] wrap-up failed: {e}")
+                        if not final_text:
+                            final_text = ("Ran out of steps before I finished that one. Here's where I got to: "
+                                          + str(result_message)[:600] + " Tell me to keep going.")
 
                 if had_tool_call:
                     for tag in ("[direct]", "[mention]", "[insult]"):
