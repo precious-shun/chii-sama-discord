@@ -46,6 +46,7 @@ UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/1
 _lock = threading.Lock()
 _cache: dict[str, Image.Image] = {}
 _cascade = None
+_cv_lock = threading.Lock()  # OpenCV cascades are not thread-safe: parallel detectMultiScale segfaults
 
 
 # ---------------- shelf ----------------
@@ -187,8 +188,10 @@ def faces(im: Image.Image) -> list[tuple[int, int, int, int]]:
             return []
     except ImportError:
         return []
-    if _cascade is None:
-        _cascade = cv2.CascadeClassifier(os.path.join(FONT_DIR, "lbpcascade_animeface.xml"))
+    with _cv_lock:
+        if _cascade is None:
+            cv2.setNumThreads(1)
+            _cascade = cv2.CascadeClassifier(os.path.join(FONT_DIR, "lbpcascade_animeface.xml"))
     if im.mode == "RGBA":
         flat = Image.new("RGB", im.size, (255, 255, 255))
         flat.paste(im, mask=im.getchannel("A"))
@@ -200,8 +203,9 @@ def faces(im: Image.Image) -> list[tuple[int, int, int, int]]:
         g = g.resize((round(g.width * s), round(g.height * s)))
     arr = cv2.equalizeHist(np.asarray(g))
     try:
-        found = _cascade.detectMultiScale(arr, scaleFactor=1.1, minNeighbors=5,
-                                          minSize=(max(24, min(g.size) // 25),) * 2)
+        with _cv_lock:
+            found = _cascade.detectMultiScale(arr, scaleFactor=1.1, minNeighbors=5,
+                                              minSize=(max(24, min(g.size) // 25),) * 2)
     except Exception:
         return []
     out = [tuple(int(v / s) for v in f) for f in found]

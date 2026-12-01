@@ -1,4 +1,6 @@
 import asyncio
+import faulthandler
+faulthandler.enable(all_threads=True)  # hard crashes (segfaults in C libs) print a traceback to the journal
 import base64
 import difflib
 import glob
@@ -5534,7 +5536,13 @@ Transcript:
                     })
                     while len(_gif_turn) > 50:
                         _gif_turn.pop(next(iter(_gif_turn)))
+                    try:
+                        _targs = json.dumps(hermes_bridge._plain(dict(current_fn_call.args)), ensure_ascii=False)[:300]
+                    except Exception:
+                        _targs = "?"
+                    print(f"[tool] {current_fn_call.name} {_targs}", flush=True)
                     result_message = await _dispatch_tool_call(current_fn_call, message, is_admin, reply_target_message)
+                    print(f"[tool] {current_fn_call.name} -> {str(result_message)[:160]!r}", flush=True)
                     if current_fn_call.name not in _GIF_QUIET_TOOLS:
                         _gif_turn[message.id]["actions"] = True
                     conversation_contents.append({"role": "model", "parts": [genai.protos.Part(function_call=current_fn_call)]})
