@@ -134,6 +134,29 @@ def init_db():
             first_seen_channel_id INTEGER
         )
     """)
+    #YouTube uploads already announced (or marked seen on first sight of a channel)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS yt_seen (
+            video_id TEXT PRIMARY KEY,
+            channel_id TEXT NOT NULL,
+            seen_at TEXT NOT NULL,
+            posted INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+    #Scheduled lives/premieres seen in the watched YouTube feeds.
+    #kind: live | premiere | none (checked, not scheduled); state: waiting | announced | done
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS yt_lives (
+            video_id TEXT PRIMARY KEY,
+            channel_id TEXT NOT NULL,
+            title TEXT,
+            url TEXT,
+            kind TEXT NOT NULL,
+            start_ts INTEGER,
+            state TEXT NOT NULL DEFAULT 'waiting',
+            checked_at TEXT NOT NULL
+        )
+    """)
     conn.commit()
     try:
         c.execute("ALTER TABLE qj_main_quests ADD COLUMN channel_message_id INTEGER")
@@ -716,5 +739,61 @@ def get_leaderboard() -> list:
     c = conn.cursor()
     c.execute("SELECT user_id, coins FROM users ORDER BY coins DESC LIMIT 10")
     rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def yt_channel_known(channel_id: str) -> bool:
+    conn = sqlite3.connect(DB_PATH)
+    row = conn.execute("SELECT 1 FROM yt_seen WHERE channel_id = ? LIMIT 1", (channel_id,)).fetchone()
+    conn.close()
+    return row is not None
+
+
+def yt_seen_ids(channel_id: str) -> set[str]:
+    conn = sqlite3.connect(DB_PATH)
+    rows = conn.execute("SELECT video_id FROM yt_seen WHERE channel_id = ?", (channel_id,)).fetchall()
+    conn.close()
+    return {r[0] for r in rows}
+
+
+def yt_mark_seen(video_id: str, channel_id: str, seen_at: str, posted: bool):
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        "INSERT OR IGNORE INTO yt_seen (video_id, channel_id, seen_at, posted) VALUES (?, ?, ?, ?)",
+        (video_id, channel_id, seen_at, int(posted)),
+    )
+    conn.commit()
+    conn.close()
+
+
+def yt_live_get(video_id: str):
+    conn = sqlite3.connect(DB_PATH)
+    row = conn.execute(
+        "SELECT video_id, channel_id, title, url, kind, start_ts, state FROM yt_lives WHERE video_id = ?",
+        (video_id,)).fetchone()
+    conn.close()
+    return row
+
+
+def yt_live_put(video_id: str, channel_id: str, title: str, url: str, kind: str,
+                start_ts: int | None, state: str, checked_at: str):
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        """INSERT INTO yt_lives (video_id, channel_id, title, url, kind, start_ts, state, checked_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(video_id) DO UPDATE SET title=excluded.title, url=excluded.url,
+             kind=excluded.kind, start_ts=excluded.start_ts, state=excluded.state,
+             checked_at=excluded.checked_at""",
+        (video_id, channel_id, title, url, kind, start_ts, state, checked_at))
+    conn.commit()
+    conn.close()
+
+
+def yt_lives_announced() -> list:
+    conn = sqlite3.connect(DB_PATH)
+    rows = conn.execute(
+        "SELECT video_id, channel_id, title, url, kind, start_ts, state FROM yt_lives "
+        "WHERE state = 'announced'").fetchall()
     conn.close()
     return rows

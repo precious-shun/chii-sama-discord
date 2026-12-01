@@ -2391,6 +2391,8 @@ async def on_ready():
     await bot.load_extension("music")
     if not backup_rollover.is_running():
         backup_rollover.start()
+    if not youtube_watch.is_running():
+        youtube_watch.start()
     if GUILD_IDS:
         for guild_id in GUILD_IDS:
             guild = discord.Object(id=guild_id)
@@ -2402,6 +2404,177 @@ async def on_ready():
     else:
         await bot.tree.sync()
     print(f"Chii-sama has arrived! Logged in as {bot.user}")
+
+
+# --- YouTube upload watcher -------------------------------------------------
+# Auto-posts every new upload from the official Love Live! channels to
+# #sukukone (user, 2026-11-19: automatic, no member commands). Uses YouTube's
+# public per-channel RSS feed (no key/account; works from the VPS even though
+# video playback is blocked here). A channel seen for the first time has its
+# current feed marked as seen without posting, so nothing old gets dumped.
+YT_ANNOUNCE_CHANNEL_ID = 1572462913615040623  # #sukukone, Egao no Tensai Team
+YT_WATCH_CHANNELS = {
+    "UCTkyJbRhal4voLZxmdRSssQ": "LoveLive! Series",   # @lovelive_series (Liella, Ikizurai-Bu!, Niji, Aqours, μ's, Fest...)
+    "UCxUgvwrVfqVpyak4cuKcevQ": "Hasunosora",         # @lovelive_hasu
+    "UCquH5NE1TBzCUwiRMmwORfQ": "Nijigasaki",         # @lovelive_nijigasaki (empty so far)
+}
+_YT_ATOM = "{http://www.w3.org/2005/Atom}"
+_YT_NS = "{http://www.youtube.com/xml/schemas/2015}"
+
+
+def _fetch_yt_feed(channel_id: str) -> list[dict]:
+    """Newest-first list of {id, title, url, published} from the channel feed."""
+    import xml.etree.ElementTree as ET
+    url = f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
+    with urllib.request.urlopen(url, timeout=20) as resp:
+        root = ET.fromstring(resp.read())
+    out = []
+    for e in root.findall(f"{_YT_ATOM}entry"):
+        vid = e.findtext(f"{_YT_NS}videoId")
+        if not vid:
+            continue
+        link = e.find(f"{_YT_ATOM}link")
+        out.append({
+            "id": vid,
+            "title": e.findtext(f"{_YT_ATOM}title") or "",
+            "url": (link.get("href") if link is not None else None) or f"https://www.youtube.com/watch?v={vid}",
+            "published": e.findtext(f"{_YT_ATOM}published") or "",
+        })
+    return out
+
+
+def _yt_video_status(video_id: str) -> dict | None:
+    """Reads a watch page's player status. From this VPS normal videos come
+    back LOGIN_REQUIRED with no details, but a scheduled live/premiere comes
+    back LIVE_STREAM_OFFLINE with isUpcoming + scheduledStartTime. None means
+    the page didn't load properly (retry later)."""
+    with urllib.request.urlopen(f"https://www.youtube.com/watch?v={video_id}", timeout=20) as resp:
+        h = resp.read().decode("utf-8", "ignore")
+    st = re.search(r'"playabilityStatus":\{"status":"([A-Z_]+)"', h)
+    if not st:
+        return None
+    sched = re.search(r'"scheduledStartTime":"(\d+)"', h)
+    return {
+        "status": st.group(1),
+        "upcoming": '"isUpcoming":true' in h,
+        "live_content": '"isLiveContent":true' in h,
+        "start_ts": int(sched.group(1)) if sched else None,
+    }
+
+
+async def _yt_check_new_live(target, v, channel_id, label, now_iso) -> bool:
+    """First look at a feed video: if it's a scheduled live/premiere, announce
+    it with a countdown and return True (so the plain 'new upload' post is
+    skipped). Records the result so each video is only checked once."""
+    loop = asyncio.get_event_loop()
+    try:
+        info = await loop.run_in_executor(None, lambda: _yt_video_status(v["id"]))
+    except Exception as e:
+        print(f"[youtube_watch] status {v['id']} failed: {e}")
+        return False
+    if info is None:
+        return False
+    if not (info["upcoming"] and info["start_ts"]):
+        database.yt_live_put(v["id"], channel_id, v["title"], v["url"], "none", None, "done", now_iso)
+        return False
+    kind = "live" if info["live_content"] else "premiere"
+    ts = info["start_ts"]
+    try:
+        await target.send(
+            f"📅 **Upcoming {'live' if kind == 'live' else 'premiere'}** on **{label}**: {v['title']}\n"
+            f"Starts <t:{ts}:F> (<t:{ts}:R>)\n{v['url']}"
+        )
+    except Exception as e:
+        print(f"[youtube_watch] couldn't announce {v['id']}: {e}")
+        return False
+    database.yt_live_put(v["id"], channel_id, v["title"], v["url"], kind, ts, "announced", now_iso)
+    return True
+
+
+async def _yt_check_started(target):
+    """For announced lives whose start time has come: once the page stops
+    saying LIVE_STREAM_OFFLINE it has started → post 'live now'. Reschedules
+    update the time; cancelled/removed or long-overdue ones are dropped."""
+    loop = asyncio.get_event_loop()
+    now = int(datetime.now(timezone.utc).timestamp())
+    now_iso = datetime.now(timezone.utc).isoformat()
+    for video_id, channel_id, title, url, kind, start_ts, _ in database.yt_lives_announced():
+        if start_ts and now < start_ts - 120:
+            continue
+        try:
+            info = await loop.run_in_executor(None, lambda: _yt_video_status(video_id))
+        except Exception:
+            continue
+        if info is None:
+            continue
+        label = YT_WATCH_CHANNELS.get(channel_id, "YouTube")
+        if info["status"] == "LIVE_STREAM_OFFLINE":
+            if info["start_ts"] and info["start_ts"] > start_ts + 60:
+                database.yt_live_put(video_id, channel_id, title, url, kind, info["start_ts"], "announced", now_iso)
+            elif now > (start_ts or now) + 6 * 3600:
+                database.yt_live_put(video_id, channel_id, title, url, kind, start_ts, "done", now_iso)
+            continue
+        if info["status"] in ("LOGIN_REQUIRED", "OK") and now < (start_ts or now) + 3 * 3600:
+            try:
+                head = "🔴 **LIVE NOW**" if kind == "live" else "🎬 **Premiering now**"
+                await target.send(f"{head} on **{label}**: {title}\n{url}")
+            except Exception as e:
+                print(f"[youtube_watch] couldn't post live-now {video_id}: {e}")
+                continue
+        # started (posted above), or private/removed/cancelled: stop tracking
+        database.yt_live_put(video_id, channel_id, title, url, kind, start_ts, "done", now_iso)
+
+
+@tasks.loop(minutes=5)
+async def youtube_watch():
+    target = bot.get_channel(YT_ANNOUNCE_CHANNEL_ID)
+    if target is None:
+        return
+    loop = asyncio.get_event_loop()
+    for channel_id, label in YT_WATCH_CHANNELS.items():
+        try:
+            entries = await loop.run_in_executor(None, lambda: _fetch_yt_feed(channel_id))
+        except Exception as e:
+            print(f"[youtube_watch] {label}: feed failed: {e}")
+            continue
+        now = datetime.now(timezone.utc).isoformat()
+        first_sight = not database.yt_channel_known(channel_id)
+        seen = database.yt_seen_ids(channel_id)
+        # Anything in the feed not yet live-checked (new uploads, and on the
+        # first run after this was added, what's already there) gets one
+        # watch-page look so scheduled streams are announced.
+        live_announced = set()
+        for v in entries:
+            if database.yt_live_get(v["id"]) is None:
+                if await _yt_check_new_live(target, v, channel_id, label, now):
+                    live_announced.add(v["id"])
+        if first_sight:
+            # first sight: remember what's there, post no old uploads
+            for v in entries:
+                database.yt_mark_seen(v["id"], channel_id, now, posted=v["id"] in live_announced)
+            if not entries:
+                database.yt_mark_seen(f"__init__{channel_id}", channel_id, now, posted=False)
+            continue
+        new = [v for v in entries if v["id"] not in seen]
+        # oldest first; a burst larger than 5 posts only the newest 5
+        new = sorted(new, key=lambda v: v["published"])
+        for v in new[:-5]:
+            database.yt_mark_seen(v["id"], channel_id, now, posted=False)
+        for v in new[-5:]:
+            if v["id"] in live_announced:
+                database.yt_mark_seen(v["id"], channel_id, now, posted=True)
+                continue
+            try:
+                await target.send(f"📺 New from **{label}**: {v['title']}\n{v['url']}")
+                database.yt_mark_seen(v["id"], channel_id, now, posted=True)
+            except Exception as e:
+                print(f"[youtube_watch] {label}: couldn't post {v['id']}: {e}")
+    await _yt_check_started(target)
+
+
+@youtube_watch.before_loop
+async def _youtube_watch_wait():
+    await bot.wait_until_ready()
 
 
 async def _fresh_attachments(message):
