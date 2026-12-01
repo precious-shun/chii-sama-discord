@@ -157,6 +157,19 @@ def init_db():
             checked_at TEXT NOT NULL
         )
     """)
+    #Reaction GIFs she can drop into a reply (url = Tenor page link, which Discord embeds).
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS reaction_gifs (
+            id TEXT PRIMARY KEY,
+            series TEXT NOT NULL,
+            url TEXT NOT NULL,
+            gif TEXT,
+            title TEXT,
+            description TEXT,
+            tags TEXT,
+            added_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
     conn.commit()
     try:
         c.execute("ALTER TABLE qj_main_quests ADD COLUMN channel_message_id INTEGER")
@@ -795,5 +808,67 @@ def yt_lives_announced() -> list:
     rows = conn.execute(
         "SELECT video_id, channel_id, title, url, kind, start_ts, state FROM yt_lives "
         "WHERE state = 'announced'").fetchall()
+    conn.close()
+    return rows
+
+
+#reaction gifs
+def reaction_gif_add(gif_id: str, series: str, url: str, gif: str, title: str,
+                     description: str, tags: str):
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        """INSERT OR REPLACE INTO reaction_gifs (id, series, url, gif, title, description, tags)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (gif_id, series, url, gif, title, description, tags))
+    conn.commit()
+    conn.close()
+
+
+def reaction_gifs_all(series: str | None = None) -> list[dict]:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    if series:
+        rows = conn.execute("SELECT * FROM reaction_gifs WHERE lower(series) LIKE ?",
+                            (f"%{series.lower()}%",)).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM reaction_gifs").fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def reaction_gif_series() -> list[tuple[str, int]]:
+    conn = sqlite3.connect(DB_PATH)
+    rows = conn.execute("SELECT series, COUNT(*) FROM reaction_gifs GROUP BY series").fetchall()
+    conn.close()
+    return rows
+
+
+#reaction gifs
+def reaction_gif_add(gif_id: str, series: str, url: str, gif: str, title: str,
+                     description: str, tags: str):
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        """INSERT OR REPLACE INTO reaction_gifs (id, series, url, gif, title, description, tags)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (gif_id, series, url, gif, title, description, tags))
+    conn.commit()
+    conn.close()
+
+
+def reaction_gifs_all(series: str | None = None) -> list[dict]:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    if series:
+        rows = conn.execute("SELECT * FROM reaction_gifs WHERE lower(series) LIKE ?",
+                            (f"%{series.lower()}%",)).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM reaction_gifs").fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def reaction_gif_series() -> list[tuple[str, int]]:
+    conn = sqlite3.connect(DB_PATH)
+    rows = conn.execute("SELECT series, COUNT(*) FROM reaction_gifs GROUP BY series").fetchall()
     conn.close()
     return rows

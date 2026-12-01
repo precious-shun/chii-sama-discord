@@ -303,6 +303,45 @@ def _image_search(query: str, max_results: int = 5) -> str:
         return f"Image search failed: {e}"
 
 
+_recent_reaction_gifs: list = []
+
+
+def _pick_reaction_gif(mood: str, series: str = "") -> str:
+    """Best keyword match from the reaction_gifs table, avoiding recent repeats."""
+    mood = mood.strip().lower()
+    if mood in ("list", "what", "which", "show"):
+        rows = database.reaction_gif_series()
+        if not rows:
+            return "No reaction GIFs saved yet."
+        words: dict = {}
+        for g in database.reaction_gifs_all():
+            for t in (g["tags"] or "").lower().split(","):
+                t = t.strip()
+                if t and t not in ("anime", "girlish number", "anime girl"):
+                    words[t] = words.get(t, 0) + 1
+        top = ", ".join(w for w, _ in sorted(words.items(), key=lambda x: -x[1])[:30])
+        return "Saved reaction GIFs: " + ", ".join(f"{s} ({n})" for s, n in rows) + f". Moods/tags: {top}"
+    gifs = database.reaction_gifs_all(series or None)
+    if not gifs:
+        return f"No saved reaction GIFs{' for ' + series if series else ''}."
+    terms = [w for w in re.findall(r"[a-z]+", mood) if len(w) > 2]
+
+    def score(g):
+        tags = (g["tags"] or "").lower()
+        text = " ".join([g["title"] or "", g["description"] or "", tags]).lower()
+        return sum(2 if re.search(rf"\b{re.escape(w)}", tags) else 1 if w in text else 0 for w in terms)
+
+    scored = [(score(g), g) for g in gifs]
+    best = max(s for s, _ in scored)
+    pool = [g for s, g in scored if s == best]
+    fresh = [g for g in pool if g["id"] not in _recent_reaction_gifs] or pool
+    g = random.choice(fresh)
+    _recent_reaction_gifs.append(g["id"])
+    del _recent_reaction_gifs[:-6]
+    note = "" if best else " (no close match for that mood, this is a random one; skip it if it doesn't fit)"
+    return f"Reaction GIF [{g['series']}: {g['title']} | {g['description']}]{note}:\n{g['url']}"
+
+
 def _image_search_items(query: str, max_results: int = 8) -> list[dict] | str:
     """Like _image_search, but returns [{url, title, description}] (or an error string)."""
     if not TAVILY_API_KEY:
@@ -1281,6 +1320,27 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
             "properties": {
                 "target": {"type": "string", "description": "Leave empty (or say 'server'/'icon') for the server's icon, or give a member's name (or 'me') for their avatar."},
             },
+        },
+    ),
+    FunctionDeclaration(
+        name="send_reaction_gif",
+        description=(
+            "Pick a reaction GIF from your saved collection (anime reaction "
+            "GIFs, e.g. Girlish Number) to send with your reply. Open to "
+            "everyone. Use it when someone asks for a GIF/reaction, or now "
+            "and then on your own when a GIF fits the mood (smug, happy, "
+            "disgusted, sleepy, thinking, thumbs up, laughing...), but don't "
+            "overdo it. Put the returned URL verbatim on its own line in your "
+            "reply so Discord plays it; never retype or invent GIF links. "
+            "mood='list' shows what series and moods are saved."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "mood": {"type": "string", "description": "Emotion/action keywords, e.g. 'smug', 'happy peace', 'disgusted', 'sleepy', 'thinking', 'laughing', 'thumbs up', 'blush'. Or 'list'."},
+                "series": {"type": "string", "description": "Optional anime/series to pick from, e.g. 'Girlish Number'. Empty = any."},
+            },
+            "required": ["mood"],
         },
     ),
     FunctionDeclaration(
@@ -4087,6 +4147,9 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
                 result_message = "Server icon updated" + (f" (zoomed in {zoom:g}x)." if zoom > 1 else ".")
         except Exception as e:
             result_message = f"Couldn't set that icon: {e}"
+    elif fn_call.name == "send_reaction_gif":
+        args = dict(fn_call.args)
+        result_message = _pick_reaction_gif(args.get("mood") or "", args.get("series") or "")
     elif fn_call.name == "show_avatar":
         args = dict(fn_call.args)
         target = (args.get("target") or "").strip().lower()
