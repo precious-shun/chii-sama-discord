@@ -40,7 +40,7 @@ SIZES = {
 MAX_SIDE = 4096
 MAX_LAYERS = 40
 MAX_BYTES = 7_500_000  # stay under Discord's upload limit
-SHELF_KEEP = 60
+SHELF_KEEP = 250
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36"}
 
 _lock = threading.Lock()

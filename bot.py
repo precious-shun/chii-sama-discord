@@ -318,6 +318,7 @@ class _PageScan(_HTMLParser):
         self.imgs: list[tuple[str, str]] = []   # (url, alt/title)
         self.links: list[tuple[str, str]] = []  # (href, text)
         self._a = None
+        self.next_url = ""
 
     def handle_starttag(self, tag, attrs):
         a = {k: (v or "") for k, v in attrs}
@@ -334,6 +335,10 @@ class _PageScan(_HTMLParser):
                     self.imgs.append((best, alt))
         elif tag == "meta" and a.get("property") in ("og:image", "twitter:image") and a.get("content"):
             self.imgs.append((a["content"], "page preview"))
+        elif tag in ("a", "link") and "next" in a.get("rel", "").lower().split() and a.get("href"):
+            self.next_url = a["href"]
+            if tag == "a":
+                self._a = [a["href"], a.get("title", "")]
         elif tag == "a" and a.get("href"):
             self._a = [a["href"], a.get("title", "")]
             if _IMG_URL.search(a["href"]):
@@ -349,14 +354,68 @@ class _PageScan(_HTMLParser):
             self._a = None
 
 
-def _gather_images(channel_id, page_url: str, keyword: str = "", limit: int = 30) -> str:
+def _next_page(page_url: str, scan: "_PageScan") -> str:
+    """Generic 'next page' finder: rel=next, a link labelled next/›/»/次へ, or
+    the same path with its page number +1 (?page=N, /page/N/)."""
+    if scan.next_url:
+        return urllib.parse.urljoin(page_url, scan.next_url)
+    for href, text in scan.links:
+        if text.strip().lower() in ("next", "next page", "next ›", "›", "»", "次へ", "次のページ", ">"):
+            return urllib.parse.urljoin(page_url, href)
+    pu = urllib.parse.urlparse(page_url)
+    q = urllib.parse.parse_qs(pu.query)
+    m = re.search(r"/page/(\d+)/?$", pu.path)
+    cur = int(q["page"][0]) if q.get("page", [""])[0].isdigit() else (int(m.group(1)) if m else None)
+    candidates = {}
+    for href, _ in scan.links:
+        u = urllib.parse.urlparse(urllib.parse.urljoin(page_url, href))
+        if u.netloc != pu.netloc:
+            continue
+        uq = urllib.parse.parse_qs(u.query)
+        if u.path.rstrip("/") == pu.path.rstrip("/") and uq.get("page", [""])[0].isdigit():
+            candidates[int(uq["page"][0])] = u.geturl()
+        mm = re.search(r"^(.*)/page/(\d+)/?$", u.path)
+        if mm and (mm.group(1).rstrip("/") == re.sub(r"/page/\d+/?$", "", pu.path).rstrip("/")):
+            candidates[int(mm.group(2))] = u.geturl()
+    if not candidates:
+        return ""
+    if cur is None:  # on the first page: the lowest page number above the first one
+        nums = sorted(candidates)
+        first = nums[0]
+        return candidates.get(first + 1, candidates[nums[1]] if len(nums) > 1 else "")
+    return candidates.get(cur + 1, "")
+
+
+def _gather_images(channel_id, page_url: str, keyword: str = "", limit: int = 30, pages: int = 1) -> str:
     """Collect the pictures on any web page (optionally only ones whose URL /
-    alt text mentions the keyword), shelve them, and list follow-able links."""
+    alt text mentions the keyword), following its 'next page' links up to
+    `pages` pages; shelve them and list follow-able links."""
     page_url = (page_url or "").strip()
     if not re.match(r"https?://", page_url):
         return "Give me a full page URL (https://...). Use web_search first if you only know the site's name."
-    limit = max(1, min(60, int(limit or 30)))
-    html_text, imgs, links, note = "", [], [], ""
+    limit = max(1, min(120, int(limit or 30)))
+    pages = max(1, min(15, int(pages or 1)))
+    all_imgs, all_links, notes, visited = [], [], [], []
+    url = page_url
+    while url and len(visited) < pages and url not in visited:
+        visited.append(url)
+        i, l, n, scan = _scan_page(url)
+        all_imgs += i
+        all_links += l
+        if n:
+            notes.append(n)
+        url = _next_page(url, scan) if scan else ""
+    imgs, links, note = all_imgs, all_links, " ".join(notes)
+    if len(visited) > 1:
+        note += f"(read {len(visited)} pages) "
+    elif pages > 1:
+        note += "(no further pages found) "
+    page_url = visited[0]
+    return _gather_finish(channel_id, page_url, imgs, links, note, keyword, limit)
+
+
+def _scan_page(page_url: str):
+    html_text, imgs, links, note, scan = "", [], [], "", None
     try:
         req = urllib.request.Request(page_url, headers={
             "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36",
@@ -371,7 +430,7 @@ def _gather_images(channel_id, page_url: str, keyword: str = "", limit: int = 30
             p.feed(html_text)
         except Exception:
             pass
-        imgs, links = p.imgs, p.links
+        imgs, links, scan = p.imgs, p.links, p
     if len(imgs) < 3 and TAVILY_API_KEY:  # JS-built or blocked page: let Tavily render it
         try:
             payload = json.dumps({"api_key": TAVILY_API_KEY, "urls": [page_url],
@@ -385,6 +444,10 @@ def _gather_images(channel_id, page_url: str, keyword: str = "", limit: int = 30
                 (imgs if _IMG_URL.search(m.group(2)) else links).append((m.group(2), m.group(1)) if not _IMG_URL.search(m.group(2)) else (m.group(2), m.group(1)))
         except Exception as e:
             note += f"(page reader failed too: {e}) "
+    return imgs, links, note, scan
+
+
+def _gather_finish(channel_id, page_url, imgs, links, note, keyword, limit) -> str:
     words = [w for w in re.split(r"[\s,]+", (keyword or "").lower()) if w]
 
     def norm(s):
@@ -407,10 +470,11 @@ def _gather_images(channel_id, page_url: str, keyword: str = "", limit: int = 30
     out = []
     for u, alt in picked[:limit]:
         sid = studio.add(channel_id, url=u, source=urllib.parse.urlparse(page_url).netloc, note=alt[:120])
-        out.append(f"- {sid}: {alt[:90] or u.rsplit('/', 1)[-1][:90]}")
+        tail = "/".join(urllib.parse.urlparse(u).path.rsplit("/", 2)[-2:])[:70]
+        out.append(f"- {sid}: {alt[:70] or '(no caption)'} [{tail}]")
     more = f" ({len(picked) - limit} more matched; raise limit or narrow the keyword)" if len(picked) > limit else ""
     return (note + f"Shelved {min(limit, len(picked))} of {len(picked)} matching pictures from that page{more} "
-            "(not checked yet: inspect_images them before using):\n" + "\n".join(out)
+            "(the [path] shows what each file is, e.g. art vs icon/thumb; not checked yet: inspect_images them before using):\n" + "\n".join(out)
             + _link_hint(page_url, links, words))
 
 
@@ -1996,7 +2060,8 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
             "properties": {
                 "url": {"type": "string", "description": "Full page URL to collect pictures from."},
                 "keyword": {"type": "string", "description": "Only pictures whose file name / alt text contains all these words (e.g. 'kaho'). Empty = all."},
-                "limit": {"type": "integer", "description": "Max pictures to shelve (default 30, max 60)."},
+                "limit": {"type": "integer", "description": "Max pictures to shelve (default 30, max 120)."},
+                "pages": {"type": "integer", "description": "Also follow the page's 'next page' links, up to this many pages in total (default 1, max 15). Use it for multi-page lists like card databases or galleries."},
             },
             "required": ["url"],
         },
@@ -4737,7 +4802,8 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
         args = dict(fn_call.args)
         result_message = await asyncio.get_event_loop().run_in_executor(
             None, lambda: _gather_images(message.channel.id, str(args.get("url") or ""),
-                                         str(args.get("keyword") or ""), args.get("limit") or 30))
+                                         str(args.get("keyword") or ""), args.get("limit") or 30,
+                                         args.get("pages") or 1))
     elif fn_call.name == "show_avatar":
         args = dict(fn_call.args)
         target = (args.get("target") or "").strip().lower()
