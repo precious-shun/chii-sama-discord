@@ -9,6 +9,7 @@ import os
 import random
 import re
 import sys
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -764,9 +765,9 @@ async def generate(prompt: str, timeout: int = 30, image: dict | None = None) ->
     """image, when given, is a {"mime_type": ..., "data": <bytes>} part sent
     alongside the text prompt — gemini-2.5/3.5-flash are both multimodal."""
     global _key_index, _model_index
-    if image is None and hermes_bridge.enabled():
+    if hermes_bridge.enabled():
         try:
-            return await hermes_bridge.generate(prompt, timeout=timeout)
+            return await hermes_bridge.generate(prompt, timeout=timeout, image=image)
         except hermes_bridge.HermesError:
             pass  # fall back to Gemini below
     total_attempts = len(GEMINI_KEYS) * len(GEMINI_MODELS)
@@ -822,7 +823,12 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
         name="log_capability_gap",
         description=(
             "Log that the user asked Chii-sama to do something she cannot "
-            "currently do. Only call this for a clear, explicit, actionable "
+            "currently do. ALWAYS call this whenever you are about to tell "
+            "someone you can't do (or can't fully do) a real request they made, "
+            "BEFORE replying — even if part of it worked. It also starts an "
+            "automatic analysis of what tools would be needed. First check "
+            "whether chaining your existing tools would do it; if so, do that "
+            "instead. Only for a clear, explicit, actionable "
             "request that she genuinely has no existing feature/command for — "
             "NOT for vague chit-chat, hypothetical questions, or anything "
             "already covered by an existing command (backup, music, draw, "
@@ -1254,7 +1260,7 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
         parameters={
             "type": "object",
             "properties": {
-                "image_url": {"type": "string", "description": "Direct URL of the image (pasted by the user or from search_image). Leave empty to use the attached/replied/recently posted image."},
+                "image_url": {"type": "string", "description": "Direct URL of the image (pasted by the user), OR a studio shelf id like img7 (a search_image result or a compose_image design, e.g. a custom crop). Leave empty to use the attached/replied/recently posted image."},
                 "zoom": {"type": "number", "description": "1 = whole picture (default). 'a little' ≈ 1.25, 'more' ≈ 1.5, 'a lot' ≈ 2. When re-zooming, go up from the previous value."},
                 "reuse_last": {"type": "boolean", "description": "True to re-crop the image used for the current icon (for 'zoom it more/less')."},
             },
@@ -1901,6 +1907,7 @@ def _log_capability_gap(message: discord.Message, request_summary: str, improvem
     entry = (
         f"## {timestamp} — #{channel_name} (requested by {message.author.display_name})\n"
         f"**Request:** {request_summary}\n"
+        f"**Message:** {' '.join((message.content or '').split())[:400]}\n"
         f"**Note:** {improvement_note}\n\n"
     )
     try:
@@ -1908,6 +1915,120 @@ def _log_capability_gap(message: discord.Message, request_summary: str, improvem
             f.write(entry)
     except Exception as e:
         print(f"[CapabilityGap ERROR] failed to write note: {e}")
+
+#for automatic Claude analysis of every capability gap (stored, never applied)
+GAP_ANALYSES_DIR = os.path.join(BACKUP_DIR, "..", "notes", "gap_analyses")
+_recent_gap_slugs: dict[str, float] = {}
+_background_tasks: set = set()
+
+_GAP_ENV_FACTS = """\
+- Bot: Python 3.14, discord.py, single file /opt/chii-sama/bot.py (~6.7k lines) + database.py (SQLite chiisama.db),
+  music.py (yt-dlp piped into FFmpegOpusAudio), hermes_bridge.py (LLM calls -> local Hermes Agent -> Claude,
+  Gemini fallback), studio.py (image shelf/inspect/compose with Pillow + OpenCV 4 anime-face detection).
+- Tools are google.generativeai FunctionDeclaration entries in CHIISAMA_TOOLS and branches in
+  _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) that return a result string.
+  Up to 8 tool calls per message. Mutating actions are gated with `if not is_admin`.
+- Runs as systemd service `chiisama` on a small Tencent Cloud VPS: NO root (only sudo systemctl
+  start/stop/restart/status chiisama), NO GPU, pip installs into /opt/chii-sama/venv only,
+  apt packages are NOT possible. Node v24 via nvm exists. ffmpeg 7 static (segfaults on network input,
+  local/pipe input fine). Heavy compute (OCR, whisper, video) should go to the owner's friend's
+  Windows GPU PC via the existing transcriber worker queue, not the VPS.
+- Existing services/keys: Tavily (web + image search, URL extract), YouTube Data API, Cloudflare Workers AI
+  (Flux image gen), Puter (gpt-image-1), Stable Horde, Gemini keys, the transcriber web app (/transcribe/),
+  a Caddy/ngrok public site for static pages, Discord bot token with admin-ish perms in the owner's servers.
+- Never: kick/ban/timeout tools, exposing secrets, letting chat users run shell commands.
+"""
+
+
+def _tool_catalog() -> str:
+    lines = []
+    for fd in CHIISAMA_TOOLS.function_declarations:
+        desc = " ".join((fd.description or "").split())
+        if len(desc) > 700:
+            desc = desc[:700] + "…"
+        try:
+            props = list(type(fd.parameters).to_dict(fd.parameters).get("properties", {}).keys()) if fd.parameters else []
+        except Exception:
+            props = []
+        lines.append(f"- {fd.name}({', '.join(props)}): {desc}")
+    return "\n".join(lines)
+
+
+async def _analyze_capability_gap(message: discord.Message, request_summary: str, improvement_note: str):
+    """Background job: ask Claude (Opus via Hermes, Gemini fallback) what it would take to make this
+    request work, and store the analysis. Never applies anything."""
+    slug = re.sub(r"[^a-z0-9]+", "-", request_summary.lower()).strip("-")[:50] or "gap"
+    now = time.time()
+    if now - _recent_gap_slugs.get(slug, 0) < 6 * 3600:
+        return  # same gap analysed recently
+    _recent_gap_slugs[slug] = now
+    try:
+        hist = database.get_history(message.channel.id, limit=12)
+        context = "\n".join(f"{u}: {c}" for u, _r, c, _t in reversed(hist) if c)[-3000:]
+    except Exception:
+        context = ""
+    prompt = (
+        "You are the engineer behind a Discord bot called Chii-sama. A server member asked her for something "
+        "she could not do. Work out exactly what it would take to make her able to do it, so the owner can "
+        "build it later. Be concrete and practical for THIS bot and THIS server environment.\n\n"
+        f"## The request\nAsked by {message.author.display_name} in #{getattr(message.channel, 'name', message.channel.id)}:\n"
+        f"{message.content}\n\nHer own summary: {request_summary}\nHer quick note: {improvement_note}\n\n"
+        f"## Recent chat in that channel (oldest first)\n{context or '(none)'}\n\n"
+        f"## Environment\n{_GAP_ENV_FACTS}\n"
+        f"## Tools she already has\n{_tool_catalog()}\n\n"
+        "## Write the analysis in Markdown with exactly these sections\n"
+        "1. **Verdict** – one paragraph: is it (a) already possible by chaining existing tools (then say which, in "
+        "what order, and why she failed: missing instruction, bad description, loop limit...), (b) needs new tools, "
+        "or (c) not feasible / not advisable here (say why and the closest alternative).\n"
+        "2. **Tools needed** – for each new or changed tool: name, purpose, arguments (types), who may use it "
+        "(everyone/admin), and how it chains with existing tools. Prefer small general building blocks over "
+        "one-purpose tools.\n"
+        "3. **Setup steps** – numbered, copy-pasteable where possible: pip packages (venv only), accounts/API keys "
+        "and where to get them (free tiers first), files/folders, where in bot.py to add code, config, "
+        "and where the compute should run.\n"
+        "4. **Code sketch** – the FunctionDeclaration(s) and the _dispatch_tool_call branch(es), plus helper "
+        "functions, in the bot's style. Keep it focused; no placeholder secrets.\n"
+        "5. **Risks and costs** – abuse, privacy, ToS, rate limits, money, VPS load.\n"
+        "6. **Test plan** – 3-5 concrete Discord messages to try and what should happen.\n"
+        "7. **Effort** – rough size (S/M/L) and anything that needs the owner (not Claude) to do by hand.\n"
+    )
+    analysis, engine = "", ""
+    try:
+        if hermes_bridge.enabled():
+            analysis = await hermes_bridge.chat(
+                [{"role": "system", "content": "You are a senior Python/discord.py engineer writing a build plan."},
+                 {"role": "user", "content": prompt}], timeout=300, model="opus")
+            engine = "Claude Opus via Hermes"
+    except Exception as e:
+        print(f"[GapAnalysis] Hermes failed, trying Gemini: {e}")
+    if not analysis:
+        try:
+            analysis = await generate(prompt, timeout=120)
+            engine = "Gemini (fallback)"
+        except Exception as e:
+            print(f"[GapAnalysis ERROR] no model could analyse '{request_summary}': {e}")
+            return
+    os.makedirs(GAP_ANALYSES_DIR, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    path = os.path.join(GAP_ANALYSES_DIR, f"{stamp}_{slug}.md")
+    header = (
+        f"# Gap analysis: {request_summary}\n\n"
+        f"- **Asked by:** {message.author.display_name} in #{getattr(message.channel, 'name', message.channel.id)}\n"
+        f"- **When:** {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}\n"
+        f"- **Message:** {message.jump_url if hasattr(message, 'jump_url') else ''}\n"
+        f"- **Original text:** {message.content[:500]}\n"
+        f"- **Analysed by:** {engine}\n"
+        f"- **Status:** NOT BUILT — plan only, needs the owner to review and build\n\n---\n\n"
+    )
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(header + analysis.strip() + "\n")
+        with open(CAPABILITY_NOTES_PATH, "a", encoding="utf-8") as f:
+            f.write(f"**Analysis:** notes/gap_analyses/{os.path.basename(path)} ({engine})\n\n")
+        print(f"[GapAnalysis] saved {path} ({engine}, {len(analysis)} chars)")
+    except Exception as e:
+        print(f"[GapAnalysis ERROR] couldn't save: {e}")
+
 
 #for Chii-sama drafting (never applying) code for her own capability gaps
 STAGED_FEATURES_DIR = os.path.join(BACKUP_DIR, "..", "staged_features")
@@ -3556,7 +3677,11 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
             args.get("request_summary", "(unspecified)"),
             args.get("improvement_note", "(unspecified)"),
         )
-        result_message = "Noted — logged for future improvement."
+        _gap_task = asyncio.create_task(_analyze_capability_gap(
+            message, args.get("request_summary", "(unspecified)"), args.get("improvement_note", "(unspecified)")))
+        _background_tasks.add(_gap_task)
+        _gap_task.add_done_callback(_background_tasks.discard)
+        result_message = "Noted — logged for future improvement, and a full build plan is being written up for the owner."
     elif fn_call.name == "draft_self_improvement":
         args = dict(fn_call.args)
         if not is_admin:
