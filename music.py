@@ -1,5 +1,6 @@
 import asyncio
 import re
+import subprocess
 from collections import deque
 
 import discord
@@ -16,10 +17,17 @@ _YTDLP_BIN  = "/opt/chii-sama/venv/bin/yt-dlp"
 _YTDLP_CONF = "/home/chiisama/yt-dlp.conf"
 _YT_ID_RE   = re.compile(r'(?:youtube\.com/watch\?v=|youtu\.be/|youtube\.com/shorts/)([a-zA-Z0-9_-]{11})')
 
-FFMPEG_OPTIONS = {
-    'before_options': '-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5',
-    'options': '-vn',
-}
+# Logged-in requests currently get SABR-only web clients with no audio-only
+# formats, so plain "best" would pick a 1080p60 stream — prefer real
+# audio-only, then the lightest muxed formats with good AAC.
+_AUDIO_FORMAT = "bestaudio/18/93/92/91/best[height<=480]/best"
+
+# The installed ffmpeg is a static build that segfaults on any network input,
+# so it never fetches URLs itself: yt-dlp downloads (with cookies + solved
+# challenges) and pipes raw bytes into ffmpeg's stdin. ffmpeg also does the
+# Opus encoding (FFmpegOpusAudio) because there's no system libopus for
+# discord.py to load — a pre-encoded Opus source skips discord.py's encoder.
+FFMPEG_PIPE_OPTIONS = {'options': '-vn'}
 
 
 # ── yt-dlp helpers ──────────────────────────────────────────────────────────
@@ -69,7 +77,7 @@ async def _get_stream(video_id: str) -> tuple[str | None, str | None, list[str]]
     """Resolve a direct playable audio URL for video_id via yt-dlp.
     Returns (stream_url, title, debug_lines); stream_url is None on failure."""
     code, out, err = await _run_ytdlp(
-        "-f", "bestaudio/best", "--no-playlist",
+        "-f", _AUDIO_FORMAT, "--no-playlist",
         "--print", "%(title)s\t%(url)s",
         video_id,
     )
@@ -110,6 +118,7 @@ class Song:
     def __init__(self, url: str, title: str, video_id: str, requester: str):
         self.url = url
         self.title = title
+        self.video_id = video_id
         self.webpage_url = f"https://www.youtube.com/watch?v={video_id}"
         self.requester = requester
 
@@ -152,11 +161,18 @@ class Music(commands.Cog):
 
         song = player.queue.popleft()
         player.current = song
-        source = discord.FFmpegPCMAudio(song.url, **FFMPEG_OPTIONS)
+        downloader = subprocess.Popen(
+            [_YTDLP_BIN, "--config-location", _YTDLP_CONF, "-f", _AUDIO_FORMAT,
+             "--no-playlist", "--quiet", "--no-warnings", "-o", "-", song.video_id],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        source = discord.FFmpegOpusAudio(downloader.stdout, pipe=True, **FFMPEG_PIPE_OPTIONS)
 
         def after(error):
             if error:
                 print(f"[Music] Playback error: {error}")
+            if downloader.poll() is None:
+                downloader.kill()
             asyncio.run_coroutine_threadsafe(self._play_next(guild_id), self.bot.loop)
 
         vc.play(source, after=after)
