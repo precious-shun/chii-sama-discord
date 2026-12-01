@@ -43,3 +43,5 @@ uritemplate==4.2.0
 urllib3==2.7.0
 wavelink==3.5.2
 yarl==1.24.2
+pillow
+opencv-python-headless<5

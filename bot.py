@@ -31,6 +31,7 @@ import google.generativeai as genai
 from google.generativeai.types import FunctionDeclaration, Tool
 import database
 import hermes_bridge
+import studio
 
 load_dotenv()
 
@@ -297,6 +298,26 @@ def _image_search(query: str, max_results: int = 5) -> str:
             return "No images found."
         lines = [f"- {img.get('title', '')} — {img.get('description', '') or 'no description'} ({img.get('url', '')})" for img in images]
         return "\n".join(lines)
+    except Exception as e:
+        return f"Image search failed: {e}"
+
+
+def _image_search_items(query: str, max_results: int = 8) -> list[dict] | str:
+    """Like _image_search, but returns [{url, title, description}] (or an error string)."""
+    if not TAVILY_API_KEY:
+        return "Image search isn't configured yet."
+    payload = json.dumps({
+        "api_key": TAVILY_API_KEY, "query": query, "max_results": max_results,
+        "include_images": True, "include_image_descriptions": True,
+    }).encode()
+    req = urllib.request.Request(
+        "https://api.tavily.com/search", data=payload,
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read())
+        return [i for i in data.get("images", []) if i.get("url")] or "No images found."
     except Exception as e:
         return f"Image search failed: {e}"
 
@@ -1607,14 +1628,90 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
         },
     ),
     FunctionDeclaration(
+        name="list_images",
+        description=(
+            "Show Chii-sama's image shelf for this channel: every picture her tools "
+            "have touched here (image search results, pictures people attached or "
+            "replied to, AI art, her own compositions), each with a short id like "
+            "img7 that other image tools take. Also adds any images in the current "
+            "message / replied-to message. Use when you need ids of earlier pictures."
+        ),
+        parameters={"type": "object", "properties": {}},
+    ),
+    FunctionDeclaration(
+        name="inspect_images",
+        description=(
+            "Look at shelf images before laying them out: returns each one's pixel "
+            "size, orientation, transparency, and the boxes [x,y,w,h] of any "
+            "anime/illustrated faces. For a composition made by compose_image it "
+            "also returns its spec, so you can tweak and re-render it."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {"ids": {"type": "array", "items": {"type": "string"}, "description": "Shelf ids like img3, or image URLs."}},
+            "required": ["ids"],
+        },
+    ),
+    FunctionDeclaration(
+        name="compose_image",
+        description=(
+            "Chii-sama's design studio: build ONE finished picture from layers "
+            "(photos/art from the shelf, collage grids, text in cute/rounded/bold/hand "
+            "fonts incl. Japanese, shapes, sparkles, hearts, glows, gradients) and post "
+            "it in the channel as a file. Use it for banners, headers, collages, "
+            "thumbnails, cards, wallpapers, memes, icons, crops/zooms, anything visual "
+            "people ask her to design or edit. Typical chain: search_image (one or more "
+            "queries) or the user's own pictures -> inspect_images -> compose_image; "
+            "to change a result, inspect_images on its id to get the spec, edit, render "
+            "again. The result goes on the shelf (so set_server_icon etc. can use its id). "
+            + studio.SPEC_HELP
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "spec": {"type": "string", "description": "The layer spec as a JSON string."},
+                "post": {"type": "boolean", "description": "Post the picture in the channel (default true). false = keep on the shelf only, for an intermediate step."},
+                "note": {"type": "string", "description": "Short label for the shelf, e.g. 'Kaho twitter header v2'."},
+            },
+            "required": ["spec"],
+        },
+    ),
+    FunctionDeclaration(
+        name="generate_art",
+        description=(
+            "Make a brand-new AI-generated picture from a text prompt (it is NOT a real "
+            "photo/official art; use search_image for those). It goes on the shelf so "
+            "compose_image can use it, e.g. as a background. Posts it unless post=false."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "What to draw, in English."},
+                "post": {"type": "boolean", "description": "Post it in the channel (default true)."},
+            },
+            "required": ["prompt"],
+        },
+    ),
+    FunctionDeclaration(
+        name="post_image",
+        description="Post a picture from the shelf in the channel as a file (e.g. a search result or an earlier composition someone wants again).",
+        parameters={
+            "type": "object",
+            "properties": {"id": {"type": "string", "description": "Shelf id like img4."}},
+            "required": ["id"],
+        },
+    ),
+    FunctionDeclaration(
         name="search_image",
         description=(
             "Search the web for real images matching a description (art, "
             "photos, official art of a character, etc.) and get back direct "
             "image URLs. Use this when asked to find a picture/art/photo of "
             "something — never guess or make up an image URL yourself. The "
-            "result gives a few candidates with descriptions; pick the one "
-            "that best matches what was actually asked for."
+            "result gives a few candidates with descriptions and shelf ids "
+            "(img7...) that compose_image / inspect_images / set_server_icon "
+            "accept; pick the ones that match what was actually asked for. "
+            "Run several queries (English and Japanese names) when you need many."
         ),
         parameters={
             "type": "object",
@@ -3368,6 +3465,72 @@ async def _steal_emoji(message: discord.Message, emoji_name: str, source_server:
     return f"Stole :{src_name}: from {src_guild_name}{renamed}: {new}"
 
 
+async def _studio_shelve_chat_images(message, reply_target_message):
+    """Put images from the asking message / replied-to message on the shelf."""
+    got = []
+    for m, who in ((message, "attached"), (reply_target_message, "replied-to")):
+        if m is None:
+            continue
+        for u in _image_urls_in(m):
+            got.append(studio.add(message.channel.id, url=u, source=who,
+                                  note=f"posted by {m.author.display_name}"))
+    return got
+
+
+async def _studio_tool(fn_call, message, reply_target_message) -> str:
+    loop = asyncio.get_event_loop()
+    args = dict(fn_call.args)
+    ch = message.channel.id
+    try:
+        new = await _studio_shelve_chat_images(message, reply_target_message)
+        if fn_call.name == "list_images":
+            return studio.listing(ch)
+        if fn_call.name == "inspect_images":
+            ids = [str(i) for i in (args.get("ids") or [])] or new
+            if not ids:
+                return "No ids given and no images in this message."
+            out = await loop.run_in_executor(None, lambda: studio.inspect(ch, ids))
+            specs = [f"{i} spec: {studio.get_spec(ch, i)}" for i in ids if studio.get_spec(ch, i)]
+            return out + ("\n" + "\n".join(specs) if specs else "")
+        if fn_call.name == "post_image":
+            sid = str(args.get("id", "")).strip()
+            data, ext = await loop.run_in_executor(None, lambda: studio.file_bytes(ch, sid))
+            await message.reply(file=discord.File(io.BytesIO(data), filename=f"{sid}.{ext}"))
+            return f"Posted {sid}."
+        if fn_call.name == "generate_art":
+            prompt = str(args.get("prompt", "")).strip()
+            data, backend = await loop.run_in_executor(None, lambda: generate_image_sync(prompt))
+            if not isinstance(data, bytes):
+                return f"Image generation failed: {data}"
+            sid = studio.add(ch, data=data, ext="png", source="ai-art", note=prompt[:150])
+            if args.get("post", True):
+                await message.reply(file=discord.File(io.BytesIO(data), filename=f"{sid}.png"))
+            return f"Generated {sid} via {backend}" + (" and posted it." if args.get("post", True) else " (on the shelf, not posted).")
+        if fn_call.name == "compose_image":
+            raw = args.get("spec", "")
+            try:
+                spec = json.loads(raw) if isinstance(raw, str) else hermes_bridge._plain(raw)
+            except json.JSONDecodeError as e:
+                return f"The spec isn't valid JSON ({e}). Fix it and try again."
+            if not isinstance(spec, dict):
+                return "The spec must be a JSON object with size/background/layers."
+            data, ext, warn = await loop.run_in_executor(None, lambda: studio.compose(ch, spec))
+            sid = studio.add(ch, data=data, ext=ext, source="composed",
+                             note=str(args.get("note") or "composition")[:150],
+                             spec=json.dumps(spec, ensure_ascii=False))
+            post = args.get("post", True)
+            if post:
+                await message.reply(file=discord.File(io.BytesIO(data), filename=f"{sid}.{ext}"))
+            print(f"[Studio] {message.author.display_name} composed {sid} ({len(data)//1024} KB){' warnings: ' + '; '.join(warn) if warn else ''}")
+            return (f"Rendered {sid} ({ext}, {len(data)//1024} KB)" + (" and posted it." if post else ", kept on the shelf.")
+                    + (" Problems: " + "; ".join(warn) if warn else ""))
+    except KeyError as e:
+        return f"Not on the shelf: {e}. Use list_images to see the ids."
+    except Exception as e:
+        return f"Studio error: {type(e).__name__}: {e}"
+    return "Unknown studio action."
+
+
 async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) -> str:
     if fn_call.name == "start_backup":
         status = database.get_backup_status(message.channel.id)
@@ -3777,7 +3940,10 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
         zoom = min(max(zoom, 1.0), 4.0)
         try:
             raw = None
-            if image_url:
+            if re.fullmatch(r"img\d+", image_url):
+                raw = (await asyncio.get_event_loop().run_in_executor(
+                    None, lambda: studio.file_bytes(message.channel.id, image_url)))[0]
+            elif image_url:
                 raw = await asyncio.get_event_loop().run_in_executor(None, lambda: _download_image(image_url))
             elif args.get("reuse_last") and message.guild.id in _last_icon_source:
                 raw = _last_icon_source[message.guild.id]
@@ -4094,9 +4260,21 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
         )
     elif fn_call.name == "search_image":
         args = dict(fn_call.args)
-        result_message = await asyncio.get_event_loop().run_in_executor(
-            None, lambda: _image_search(args.get("query", ""))
+        items = await asyncio.get_event_loop().run_in_executor(
+            None, lambda: _image_search_items(args.get("query", ""))
         )
+        if isinstance(items, str):
+            result_message = items
+        else:
+            lines = []
+            for it in items:
+                desc = (it.get("description") or "").strip() or "no description"
+                sid = studio.add(message.channel.id, url=it["url"], source="search",
+                                 note=f"{args.get('query', '')}: {desc[:120]}")
+                lines.append(f"- {sid}: {desc} ({it['url']})")
+            result_message = "\n".join(lines)
+    elif fn_call.name in ("list_images", "inspect_images", "compose_image", "generate_art", "post_image"):
+        result_message = await _studio_tool(fn_call, message, reply_target_message)
     elif fn_call.name == "transcribe_video":
         args = dict(fn_call.args)
         result_message = await asyncio.get_event_loop().run_in_executor(
@@ -4708,7 +4886,7 @@ Transcript:
                 current_response = response
                 had_tool_call = False
                 final_text = ""
-                for _ in range(3):
+                for _ in range(8):  # design chains: search x2, inspect, compose, fixes
                     current_fn_call = _get_function_call(current_response)
                     if not current_fn_call:
                         final_text = _get_response_text(current_response).strip()
