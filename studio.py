@@ -290,7 +290,16 @@ def _round_mask(size, radius) -> Image.Image:
 def _place(canvas: Image.Image, im: Image.Image, box, L: dict):
     x, y, w, h = (round(v) for v in box)
     fit = L.get("fit", "cover")
-    tile = _fit(im.convert("RGBA"), w, h, fit, L.get("focus", "face"))
+    pol = L.get("polaroid")
+    if pol:  # white photo frame: box is the outer frame, the picture sits inside
+        pol = pol if isinstance(pol, dict) else {}
+        pad, bottom = int(pol.get("pad", max(5, w * 0.05))), int(pol.get("bottom", max(12, h * 0.16)))
+        inner = _fit(im.convert("RGBA"), max(4, w - 2 * pad), max(4, h - pad - bottom), "cover", L.get("focus", "face"))
+        tile = Image.new("RGBA", (w, h), _color(pol.get("color", "#ffffff")))
+        tile.alpha_composite(inner, (pad, pad))
+        fit = "stretch"
+    else:
+        tile = _fit(im.convert("RGBA"), w, h, fit, L.get("focus", "face"))
     if fit == "contain":
         x += (w - tile.width) // 2
         y += (h - tile.height) // 2
@@ -326,8 +335,11 @@ def _place(canvas: Image.Image, im: Image.Image, box, L: dict):
         x, y = round(cx - tile.width / 2), round(cy - tile.height / 2)
     if L.get("shadow"):
         sh = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-        sh.paste((0, 0, 0, 110), (x + 6, y + 10), tile.getchannel("A"))
-        canvas.alpha_composite(sh.filter(ImageFilter.GaussianBlur(12)))
+        s = L.get("shadow")
+        alpha = round(255 * s) if isinstance(s, float) and 0 < s < 1 else 110
+        col = _color(L.get("shadow_color", "#000000"))[:3]
+        sh.paste(col + (alpha,), (x + 4, y + 6), tile.getchannel("A"))
+        canvas.alpha_composite(sh.filter(ImageFilter.GaussianBlur(10)))
     canvas.alpha_composite(tile, (x, y)) if x >= 0 and y >= 0 and x + tile.width <= canvas.width and y + tile.height <= canvas.height else _paste_clipped(canvas, tile, x, y)
 
 
@@ -449,6 +461,31 @@ def _shape(canvas: Image.Image, L: dict, W, H):
         d.polygon(pts, fill=fill, outline=outline, width=ow)
     elif shape == "heart":
         d.polygon(_heart(x, y, w, h), fill=fill, outline=outline, width=ow)
+    elif shape == "rays":  # sunburst: alternating wedges around a centre, clipped to the box
+        cx = x + _num(L.get("cx", "50%"), w)
+        cy = y + _num(L.get("cy", "50%"), h)
+        step = float(L.get("step", 7.5))
+        c2 = _color(L.get("fill2", "#ffffff00"), L.get("opacity", 1))
+        R = math.hypot(W, H) * 1.5
+        a, i = 0.0, 0
+        while a < 360:
+            p = [(cx, cy)] + [(cx + R * math.cos(math.radians(t)), cy + R * math.sin(math.radians(t)))
+                              for t in (a, a + step / 2, a + step)]
+            d.polygon(p, fill=fill if i % 2 == 0 else c2)
+            a += step
+            i += 1
+        clip = Image.new("L", canvas.size, 0)
+        ImageDraw.Draw(clip).rectangle(xy, fill=255)
+        layer.putalpha(Image.composite(layer.getchannel("A"), clip, clip))
+    elif shape == "flower":  # five round petals + centre
+        cx, cy, r = x + w / 2, y + h / 2, min(w, h) / 2
+        pr = r * 11 / 30
+        for k in range(5):
+            t = math.radians(-90 + 72 * k)
+            px, py = cx + r * 0.53 * math.cos(t), cy + r * 0.53 * math.sin(t)
+            d.ellipse((px - pr, py - pr, px + pr, py + pr), fill=fill)
+        cr = r * 8 / 30
+        d.ellipse((cx - cr, cy - cr, cx + cr, cy + cr), fill=_color(L.get("center", "#FFD84D")))
     elif shape == "line":
         d.line((x, y, x + w, y + h), fill=outline or fill, width=max(1, int(L.get("width", 4))))
     elif shape == "glow":  # soft blurred blob, e.g. behind text so it reads over busy art
@@ -515,6 +552,69 @@ def _open_many(channel_id, refs, warn):
         return list(ex.map(one, refs))
 
 
+def _badge(canvas: Image.Image, L: dict, W, H):
+    x, y, w, h = (round(v) for v in _box(L.get("box"), W, H))
+    tile = Image.new("RGBA", (max(4, w), max(4, h)), (0, 0, 0, 0))
+    d = ImageDraw.Draw(tile)
+    bw = int(L.get("outline_width", 0)) if L.get("outline") else 0
+    shape = L.get("shape", "circle")
+    if shape in ("circle", "ellipse"):
+        if bw:
+            d.ellipse((0, 0, w - 1, h - 1), fill=_color(L["outline"]))
+        d.ellipse((bw, bw, w - 1 - bw, h - 1 - bw), fill=_color(L.get("fill", "#ffd84d")))
+    else:
+        r = min(w, h) / 2 if shape == "pill" else _num(L.get("radius", 12), min(w, h))
+        if bw:
+            d.rounded_rectangle((0, 0, w - 1, h - 1), radius=r, fill=_color(L["outline"]))
+        d.rounded_rectangle((bw, bw, w - 1 - bw, h - 1 - bw), radius=max(0, r - bw), fill=_color(L.get("fill", "#ffd84d")))
+    size = _num(L.get("size", h * 0.45), h)
+    f = _font(L.get("font", "rounded"), size)
+    text = str(L.get("text", ""))
+    while size > 8 and d.textlength(text, font=f) > w - 2 * bw - 6:
+        size *= 0.92
+        f = _font(L.get("font", "rounded"), size)
+    d.text((w / 2, h / 2), text, font=f, anchor="mm", fill=_color(L.get("color", "#5a2e00")))
+    _place(canvas, tile, (x, y, w, h), {"fit": "stretch", "rotate": L.get("rotate", 0),
+                                        "shadow": L.get("shadow"), "shadow_color": L.get("shadow_color", "#000000")})
+
+
+TEMPLATE_DIR = os.path.join(BASE, "templates")
+
+
+def templates() -> dict:
+    out = {}
+    for fn in sorted(os.listdir(TEMPLATE_DIR)) if os.path.isdir(TEMPLATE_DIR) else []:
+        if fn.endswith(".json"):
+            try:
+                t = json.load(open(os.path.join(TEMPLATE_DIR, fn), encoding="utf-8"))
+                out[fn[:-5]] = t
+            except Exception:
+                pass
+    return out
+
+
+def fill_template(name: str, images: list, options: dict | None = None) -> dict:
+    """Template spec with its photo slots filled. Slots are image layers whose
+    src is "{n}"; images fill them in order (repeating if there are fewer).
+    options override the template's "options" (e.g. colours) via {{key}}."""
+    t = templates().get(name)
+    if not t:
+        raise ValueError(f"no template {name!r}; have: {', '.join(templates()) or 'none'}")
+    if not images:
+        raise ValueError("give at least one image id")
+    opts = {k: v.get("default") for k, v in (t.get("options") or {}).items()}
+    opts.update({k: v for k, v in (options or {}).items() if v})
+    raw = json.dumps(t["spec"])
+    for k, v in opts.items():
+        raw = raw.replace("{{" + k + "}}", str(v))
+    spec = json.loads(raw)
+    for L in spec.get("layers", []):
+        s = str(L.get("src", ""))
+        if L.get("type") == "image" and s.startswith("{") and s.endswith("}"):
+            L["src"] = images[(int(s[1:-1]) - 1) % len(images)]
+    return spec
+
+
 def compose(channel_id, spec: dict) -> tuple[bytes, str, list[str]]:
     """Render a spec; returns (bytes, ext, warnings)."""
     warn: list[str] = []
@@ -540,6 +640,8 @@ def compose(channel_id, spec: dict) -> tuple[bytes, str, list[str]]:
                 _text(canvas, L, W, H)
             elif t == "shape":
                 _shape(canvas, L, W, H)
+            elif t == "badge":
+                _badge(canvas, L, W, H)
             else:
                 warn.append(f"unknown layer type {t!r}")
         except Exception as e:
@@ -568,7 +670,11 @@ SPEC_HELP = (
     "{\"type\":\"text\",\"text\":\"...\",\"x\":\"50%\",\"y\":\"50%\",\"anchor\":\"mm\",\"font\":\"cute|rounded|bold|hand\",\"size\":90,"
     "\"color\":\"#hex\",\"stroke\":{\"color\":\"#fff\",\"width\":8},\"shadow\":true,\"max_width\":900,\"align\":\"center\"}; "
     "{\"type\":\"shape\",\"shape\":\"rect|rounded|pill|ellipse|star|sparkle|heart|line|glow|gradient\",\"box\":[..],\"fill\":\"#hex or #rrggbbaa\","
-    "\"outline\":\"#hex\",\"outline_width\":4,\"opacity\":0.9,\"radius\":24,\"from\":\"#hex\",\"to\":\"#hex00\",\"angle\":90}. "
+    "\"outline\":\"#hex\",\"outline_width\":4,\"opacity\":0.9,\"radius\":24,\"from\":\"#hex\",\"to\":\"#hex00\",\"angle\":90}; "
+    "extra shapes: rays (sunburst: fill + fill2, cx/cy, step degrees), flower (fill = petals, center colour); "
+    "image extras: \"polaroid\":{\"pad\":12,\"bottom\":40} (white photo frame; box = outer frame), \"shadow\":0.25 (softer); "
+    "{\"type\":\"badge\",\"shape\":\"circle|pill|rounded\",\"box\":[..],\"fill\":\"#hex\",\"outline\":\"#fff\",\"outline_width\":3,"
+    "\"text\":\"HANA!\",\"font\":\"rounded\",\"size\":16,\"color\":\"#hex\",\"rotate\":10,\"shadow\":0.25} (tilted sticker with text). "
     "Tips: put a glow or pill shape behind text over busy art; sparkles/hearts as small accents; "
     "keep the main text inside the middle 70% (Twitter headers hide the bottom-left for the avatar)."
 )

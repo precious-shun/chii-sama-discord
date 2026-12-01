@@ -315,7 +315,7 @@ _GIF_QUIET_TOOLS = {  # read-only / chatty tools that don't count as a server ac
     "send_reaction_gif", "web_search", "search_image", "read_link", "show_avatar",
     "search_server_history", "find_image_in_history", "get_lyrics", "list_lovelive_concerts", "search_lovelive_site",
     "search_emoji_site", "see", "resolve_member_mention", "list_images", "inspect_images",
-    "compose_image", "generate_art", "post_image", "save_knowledge",
+    "compose_image", "generate_art", "post_image", "use_template", "save_knowledge",
 }
 
 
@@ -1785,6 +1785,30 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
                 "note": {"type": "string", "description": "Short label for the shelf, e.g. 'Kaho twitter header v2'."},
             },
             "required": ["spec"],
+        },
+    ),
+    FunctionDeclaration(
+        name="use_template",
+        description=(
+            "Fill one of your saved design templates with pictures and render "
+            "it, e.g. the Egao no Tensai X/Twitter banner (24 tilted polaroid "
+            "photo slots around the title). name='list' shows the templates, "
+            "their slot counts and text/colour options. Workflow: search_image "
+            "(several queries) -> inspect_images to keep only pictures that "
+            "really show the right character -> use_template with those ids "
+            "(best/clearest first: the first slots are the biggest frames; "
+            "fewer images than slots just repeat). Posts the result unless "
+            "post=false; it lands on the shelf so you can tweak and re-render."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Template name, or 'list'."},
+                "images": {"type": "array", "items": {"type": "string"}, "description": "Shelf ids (img3, img7, ...) in slot order, biggest frames first."},
+                "options": {"type": "string", "description": "Optional JSON object overriding template options, e.g. {\"sun\": \"#F7A8B8\", \"title1\": \"Egao no\"}."},
+                "post": {"type": "boolean", "description": "Post the finished image (default true)."},
+            },
+            "required": ["name"],
         },
     ),
     FunctionDeclaration(
@@ -3905,6 +3929,36 @@ async def _studio_tool(fn_call, message, reply_target_message) -> str:
             data, ext = await loop.run_in_executor(None, lambda: studio.file_bytes(ch, sid))
             await message.reply(file=discord.File(io.BytesIO(data), filename=f"{sid}.{ext}"))
             return f"Posted {sid}."
+        if fn_call.name == "use_template":
+            name = str(args.get("name", "")).strip()
+            tpls = studio.templates()
+            if not name or name == "list" or name not in tpls:
+                lines = []
+                for k, t in tpls.items():
+                    opts_txt = ", ".join(f"{o}={v.get('default')!r}" for o, v in (t.get("options") or {}).items())
+                    lines.append(f"- {k}: {t.get('title', '')}, {t.get('slots', '?')} photo slots. "
+                                 f"{t.get('about', '')} Options: {opts_txt}")
+                head = "" if name in ("", "list") else f"No template called {name!r}. "
+                return head + ("Templates:\n" + "\n".join(lines) if lines else "No templates saved.")
+            images = [str(i) for i in (args.get("images") or [])]
+            raw = args.get("options") or ""
+            try:
+                opts = json.loads(raw) if isinstance(raw, str) and raw.strip() else (hermes_bridge._plain(raw) if raw else {})
+            except json.JSONDecodeError as e:
+                return f"options isn't valid JSON ({e})."
+            try:
+                spec = studio.fill_template(name, images, opts if isinstance(opts, dict) else {})
+            except ValueError as e:
+                return str(e)
+            data, ext, warn = await loop.run_in_executor(None, lambda: studio.compose(ch, spec))
+            sid = studio.add(ch, data=data, ext=ext, source="template",
+                             note=f"{name} with {', '.join(images[:6])}{'...' if len(images) > 6 else ''}",
+                             spec=json.dumps(spec, ensure_ascii=False))
+            if args.get("post", True):
+                await message.reply(file=discord.File(io.BytesIO(data), filename=f"{name}.{ext}"))
+            return (f"Rendered {name} as {sid}" + (" and posted it." if args.get("post", True) else " (on the shelf, not posted).")
+                    + (f" Warnings: {'; '.join(warn)}" if warn else "")
+                    + " Its full spec is saved, so you can compose_image a tweaked copy.")
         if fn_call.name == "generate_art":
             prompt = str(args.get("prompt", "")).strip()
             data, backend = await loop.run_in_executor(None, lambda: generate_image_sync(prompt))
@@ -4727,7 +4781,7 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
                                  note=f"{args.get('query', '')}: {desc[:120]}")
                 lines.append(f"- {sid}: {desc} ({it['url']})")
             result_message = "\n".join(lines)
-    elif fn_call.name in ("list_images", "inspect_images", "compose_image", "generate_art", "post_image"):
+    elif fn_call.name in ("list_images", "inspect_images", "compose_image", "generate_art", "post_image", "use_template"):
         result_message = await _studio_tool(fn_call, message, reply_target_message)
     elif fn_call.name == "transcribe_video":
         args = dict(fn_call.args)
