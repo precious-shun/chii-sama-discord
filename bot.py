@@ -1,15 +1,19 @@
 import asyncio
 import base64
+import difflib
+import glob
 import io
 import json
 import os
 import random
 import re
 import sys
+import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta, time as dtime
 
 # Under systemd (no tty), Python fully buffers stdout instead of line-buffering
 # it, so print()-based logs (ours and any library's) can sit unflushed for a
@@ -20,9 +24,10 @@ sys.stderr.reconfigure(line_buffering=True)
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 from dotenv import load_dotenv
 import google.generativeai as genai
+from google.generativeai.types import FunctionDeclaration, Tool
 import database
 
 load_dotenv()
@@ -31,6 +36,34 @@ DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID")
 CF_API_TOKEN = os.getenv("CF_API_TOKEN")
 PUTER_AUTH_TOKEN = os.getenv("PUTER_AUTH_TOKEN")
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
+
+BACKUP_DIR = os.getenv("BACKUP_DIR", "backups")
+os.makedirs(BACKUP_DIR, exist_ok=True)
+
+KNOWLEDGE_DIR = os.path.join(BACKUP_DIR, "..", "knowledge")
+os.makedirs(KNOWLEDGE_DIR, exist_ok=True)
+
+EMOJI_OVERFLOW_DIR = os.path.join(BACKUP_DIR, "..", "emoji_overflow")
+LYRICS_LIBRARY_DIR = os.path.expanduser("~/transcriber/library")
+LYRICS_META_PATH = os.path.expanduser("~/karaoke-site/data/meta/library_meta.json")
+MATCHBOX_BOT_ID = 1145363441524166758
+MATCHBOX_LYRICS_GUILD_ID = 815841442584592406  # Egao no Tensai Team only
+EMOJI_COLLECT_GUILD_ID = 815841442584592406  # Egao no Tensai Team only
+CUSTOM_EMOJI_RE = re.compile(r'<(a)?:(\w+):(\d+)>')
+EMOJIGG_VIEW_RE = re.compile(r'\[View\]\(https://emoji\.gg/emoji/(\d+)-([a-z0-9][a-z0-9-]*)\)')
+EMOJIGG_IMG_RE = re.compile(r'\((https://cdn\d*\.emoji\.gg/emojis/[^)\s]+\.(png|gif))\)')
+
+_STOPWORDS = {
+    "the", "and", "for", "are", "but", "not", "you", "your", "with", "this",
+    "that", "did", "does", "have", "has", "was", "were", "what", "when",
+    "where", "who", "how", "chii", "sama", "chiisama", "chitose", "karasuma",
+    "can", "could", "would", "should", "about", "from", "just", "like",
+}
+
+
+def _tokenize(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]+", text.lower()) if len(w) > 2 and w not in _STOPWORDS}
 
 GEMINI_KEYS = [v for k, v in sorted(os.environ.items()) if k.startswith("GEMINI_API_KEY_") and v]
 GEMINI_MODELS = ["gemini-2.5-flash", "gemini-3.5-flash"]
@@ -60,6 +93,411 @@ def fetch_news(region: str = "world", limit: int = 8) -> str:
     except Exception as e:
         print(f"[News fetch error] {e}")
         return ""
+
+
+def _web_search(query: str, max_results: int = 5) -> str:
+    if not TAVILY_API_KEY:
+        return "Search isn't configured yet."
+    payload = json.dumps({
+        "api_key": TAVILY_API_KEY,
+        "query": query,
+        "max_results": max_results,
+        "search_depth": "basic",
+    }).encode()
+    req = urllib.request.Request(
+        "https://api.tavily.com/search", data=payload,
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read())
+        results = data.get("results", [])
+        if not results:
+            return "No results found."
+        lines = [f"- {r.get('title', '')}: {r.get('content', '')} ({r.get('url', '')})" for r in results]
+        return "\n".join(lines)
+    except Exception as e:
+        return f"Search failed: {e}"
+
+
+def _extract_url(url: str, max_chars: int = 2000) -> str:
+    """Fetches the real content of a specific link (article, tweet/X post, etc.)
+    via Tavily's extract API, which renders server-side (including waiting on
+    client-side JS) so it works even on JS-heavy sites. Returns a trimmed
+    plain-text excerpt with links preserved."""
+    if not TAVILY_API_KEY:
+        return "Link reading isn't configured yet."
+    payload = json.dumps({
+        "api_key": TAVILY_API_KEY, "urls": [url], "extract_depth": "advanced",
+    }).encode()
+    req = urllib.request.Request(
+        "https://api.tavily.com/extract", data=payload,
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read())
+        results = data.get("results", [])
+        if not results:
+            failed = data.get("failed_results", [])
+            reason = failed[0].get("error", "unknown error") if failed else "no content found"
+            return f"Couldn't read that link: {reason}"
+        r = results[0]
+        title = r.get("title", "")
+        content = r.get("raw_content", "") or ""
+        # strip generic nav/login boilerplate some sites (e.g. X) prepend
+        content = re.sub(r"^(\[Log in\].*?\n+|\[Sign up\].*?\n+)+", "", content).strip()
+        content = content[:max_chars]
+        return f"Title: {title}\n\n{content}"
+    except Exception as e:
+        return f"Couldn't read that link: {e}"
+
+
+# Every series is read from the site's shared Live Concerts page and filtered
+# by tag here: the per-series pages are JS-only and now render as an empty
+# "Loading concerts..." shell, while the shared page lists everything.
+LOVELIVE_CONCERTS_URL = "https://lovelive-es.blogspot.com/p/live-concerts.html"
+LOVELIVE_SERIES = {
+    # canonical: (display name, tags on the shared page that belong to it)
+    "aqours": ("Love Live! Sunshine!! Aqours", {"Aqours", "AZALEA", "CYaRon!", "Guilty Kiss", "Saint Snow", "Genjitsu no Yohane"}),
+    "nijigasaki": ("Love Live! Nijigasaki High School Idol Club", {"Nijigasaki"}),
+    "liella": ("Love Live! Superstar!! Liella!", {"Liella!"}),
+    "muse": ("Love Live! School Idol Project μ's", {"µ's", "μ's"}),
+    "hasunosora": ("Love Live! Hasunosora Girls High School Idol Club", {"Hasunosora"}),
+    "bluebird": ("Love Live! Bluebird Ikizurai-Bu!", {"Ikizurai-Bu!"}),
+    # Cross-series events: Love Live! Fest, Asia Tour, COUNTDOWN, Unit Koushien...
+    "series": ("Love Live! Series (cross-series events like Love Live! Fest)", {"Love Live! Series"}),
+}
+LOVELIVE_SERIES_ALIASES = {
+    "aqours": "aqours", "sunshine": "aqours", "saint snow": "aqours", "guilty kiss": "aqours",
+    "azalea": "aqours", "cyaron": "aqours", "yohane": "aqours",
+    "nijigasaki": "nijigasaki", "niji": "nijigasaki",
+    "liella": "liella", "superstar": "liella",
+    "muse": "muse", "mu's": "muse", "mus": "muse", "school idol project": "muse", "sip": "muse",
+    "hasunosora": "hasunosora", "hasu": "hasunosora",
+    "bluebird": "bluebird", "ikizuraibu": "bluebird", "ikizurai": "bluebird", "ikizulive": "bluebird", "ikizu": "bluebird",
+    # checked last, so a group name in the same phrase wins
+    "fest": "series", "fes": "series", "love live series": "series", "lovelive series": "series",
+    "all series": "series", "anniversary": "series", "asia tour": "series",
+    "countdown": "series", "unit koushien": "series", "series": "series",
+}
+_LL_ENTRY_RE = re.compile(
+    r'\[!\[[^\]]*\]\([^)]*\)\s*(?P<title>[^\]]+?)\]'
+    r'\((?P<link>https://lovelive-es\.blogspot\.com/\d{4}/\d{2}/[^)\s]+)\)'
+    r'\s*(?P<date>\d{4}/\d{2}/\d{2})?(?P<tags>[^\[]*)'
+)
+
+
+def _resolve_lovelive_series(name: str) -> tuple[str, set, str] | None:
+    key = re.sub(r"[^a-z0-9' ]", "", (name or "").lower()).strip()
+    key = re.sub(r"\s+", " ", key)
+    if not key:
+        return None
+    for alias, canonical in LOVELIVE_SERIES_ALIASES.items():
+        if alias in key or key in alias:
+            display_name, tags = LOVELIVE_SERIES[canonical]
+            return display_name, tags, canonical
+    return None
+
+
+def _list_lovelive_concerts(series: str, concert: str = "") -> str:
+    """Looks up a Love Live! sub-series' concert list (title | post link |
+    date | tags per release) from lovelive-es.blogspot.com, a fan resource
+    site. The page is JS-rendered, hence the advanced-depth _extract_url;
+    entries are compacted to one line each so the whole list fits."""
+    resolved = _resolve_lovelive_series(series)
+    if not resolved:
+        known = ", ".join(v[0] for v in LOVELIVE_SERIES.values())
+        return (f"'{series}' isn't one of the known series ({known}). "
+                f"Call search_lovelive_site with the concert's name instead.")
+    name, wanted, _ = resolved
+    content = _extract_url(LOVELIVE_CONCERTS_URL, max_chars=300000)
+    rows = []
+    for m in _LL_ENTRY_RE.finditer(content):
+        tags = [t.strip() for t in m["tags"].split("\n") if t.strip()]
+        if not wanted.intersection(tags):
+            continue
+        rows.append(f"- {m['title'].strip()} | {m['link']} | {m['date'] or '?'} | {', '.join(tags)}")
+    # The list lags behind new posts, so also run the site search for the
+    # concert asked about; otherwise the model "settles" for an older edition
+    # (it once gave the 9th Anniversary Fest for the 15th).
+    extra = ""
+    if concert.strip():
+        found = _search_lovelive_site(concert)
+        listed = {r.split(" | ")[1] for r in rows}
+        new = [l for l in found.splitlines()[1:]
+               if l.startswith("- ") and l.count(" | ") >= 3
+               and l.split(" | ")[1] not in listed
+               and any(lab.strip().startswith(t) for t in wanted
+                       for lab in l.split(" | ")[3].split(","))]
+        if new:
+            extra = ("\n\nNewer posts from the site search for "
+                     f"'{concert}' (not in the list yet):\n" + "\n".join(new))
+    if not rows and not extra:
+        return (f"Couldn't read any {name} concerts from the list right now. "
+                f"Try search_lovelive_site with the concert's name.")
+    return (
+        f"{name} concerts, newest first (title | post link | date | tags):\n"
+        + "\n".join(rows) + extra
+        + "\n\nOnly use a post whose title matches what was asked EXACTLY, "
+          "including every number (15th is not 9th, 2nd is not 1st, years "
+          "must match). If none matches, call search_lovelive_site; if that "
+          "has no match either, say the site doesn't have it. Never offer a "
+          "different edition as a substitute."
+    )
+
+
+def _search_lovelive_site(query: str) -> str:
+    """Searches lovelive-es.blogspot.com's own post search (newer than the
+    Live Concerts list) and returns title | post link | date | labels."""
+    q = (query or "").strip()
+    if not q:
+        return "Give me something to search for."
+    url = ("https://lovelive-es.blogspot.com/search?q="
+           + urllib.parse.quote_plus(q) + "&max-results=20")
+    content = _extract_url(url, max_chars=200000)
+    rows = []
+    for block in re.split(r'\n## ', content)[1:]:
+        m = re.match(r'\[(?P<title>[^\]]+)\]\((?P<link>https://lovelive-es\.blogspot\.com/\d{4}/\d{2}/[^)\s"]+)', block)
+        if not m:
+            continue
+        date = re.search(r'Released on (\d{4}/\d{2}/\d{2})', block)
+        labels = [l for l in re.findall(r'\[([^\]]+)\]\(https://lovelive-es\.blogspot\.com/search/label/', block)
+                  if l != "resources_lovelive"]
+        rows.append(f"- {m['title'].strip()} | {m['link']} | {date.group(1) if date else '?'} | {', '.join(labels)}")
+    if not rows:
+        if content.startswith("Couldn't read"):
+            return content
+        return f"No posts on the site match '{q}'."
+    return f"Posts matching '{q}' (title | post link | date | labels):\n" + "\n".join(rows)
+
+
+def _image_search(query: str, max_results: int = 5) -> str:
+    """Finds real image URLs matching a query via Tavily's image search."""
+    if not TAVILY_API_KEY:
+        return "Image search isn't configured yet."
+    payload = json.dumps({
+        "api_key": TAVILY_API_KEY,
+        "query": query,
+        "max_results": max_results,
+        "include_images": True,
+        "include_image_descriptions": True,
+    }).encode()
+    req = urllib.request.Request(
+        "https://api.tavily.com/search", data=payload,
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read())
+        images = data.get("images", [])
+        if not images:
+            return "No images found."
+        lines = [f"- {img.get('title', '')} — {img.get('description', '') or 'no description'} ({img.get('url', '')})" for img in images]
+        return "\n".join(lines)
+    except Exception as e:
+        return f"Image search failed: {e}"
+
+
+def _download_image(url: str) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return resp.read()
+
+
+def _search_emoji_site(query: str, max_results: int = 6) -> str:
+    """Searches emoji.gg for a specific custom emoji. Its /emojis/<slug>
+    pages are tag-based, not full-text search, so results are re-ranked by
+    how many query words actually appear in the candidate's name."""
+    slug_query = re.sub(r'[^a-z0-9]+', '-', query.lower()).strip('-') or "emoji"
+    content = _extract_url(f"https://emoji.gg/emojis/{slug_query}", max_chars=8000)
+    if content.startswith("Couldn't read that link"):
+        return f"Couldn't search emoji.gg for '{query}': {content}"
+    # emoji.gg silently redirects an unknown tag to its homepage instead of
+    # a real 404 — that homepage still lists a generic "trending" block, so
+    # without this check an unmatched query would wrongly return those as
+    # if they were real results. Detect it by the homepage's exact title.
+    if content.split("\n", 1)[0].strip() == "Title: Discord Emojis | Discord & Slack Emoji List":
+        return f"No dedicated results on emoji.gg for '{query}' — it doesn't have a tag/category for that."
+    seen_ids = set()
+    candidates = []
+    for id_str, slug in EMOJIGG_VIEW_RE.findall(content):
+        if id_str in seen_ids:
+            continue
+        seen_ids.add(id_str)
+        candidates.append((id_str, slug))
+    if not candidates:
+        return f"No emoji found on emoji.gg for '{query}'."
+    query_words = re.findall(r'[a-z0-9]+', query.lower())
+    candidates.sort(key=lambda c: sum(1 for w in query_words if w in c[1]), reverse=True)
+    lines = []
+    for id_str, slug in candidates[:max_results]:
+        name = slug.replace("-", "_")
+        lines.append(f"- {name} — https://emoji.gg/emoji/{id_str}-{slug}")
+    return (
+        "Candidates from emoji.gg (pick the best match, then call add_emoji "
+        "with its URL as emojigg_url):\n" + "\n".join(lines)
+    )
+
+
+def _fetch_emojigg_image(detail_url: str) -> tuple[bytes, bool]:
+    """Resolves an emoji.gg emoji page to its real CDN image, since the CDN
+    subdomain (cdn1/cdn2/cdn3...) isn't predictable from the listing alone."""
+    content = _extract_url(detail_url, max_chars=3000)
+    m = EMOJIGG_IMG_RE.search(content)
+    if not m:
+        raise RuntimeError("couldn't find that emoji's image on its emoji.gg page")
+    img_url, ext = m.group(1), m.group(2)
+    return _download_image(img_url), ext == "gif"
+
+
+def _norm_title(t: str) -> str:
+    return re.sub(r'[^a-z0-9]', '', t.lower())
+
+
+def _find_lyrics(query: str, min_ratio: float = 0.6) -> dict | None:
+    """Fuzzy-matches query against every song title in the lyrics library
+    (populated from the Love Live! wiki + whisper-transcribed discs). Exact
+    normalized match wins outright; otherwise the highest difflib ratio,
+    boosted when the query is a short/partial version of the title. Only
+    boosting query-in-title (not the reverse) matters: a short title like
+    "1.2.3!" would otherwise match as a false-positive substring of almost
+    any long, unrelated query."""
+    norm_q = _norm_title(query)
+    if not norm_q:
+        return None
+    best = None  # (ratio, title, romaji)
+    for path in glob.glob(os.path.join(LYRICS_LIBRARY_DIR, "*.json")):
+        try:
+            with open(path, encoding="utf-8") as f:
+                d = json.load(f)
+        except Exception:
+            continue
+        title = d.get("title", "")
+        norm_t = _norm_title(title)
+        if not norm_t:
+            continue
+        if norm_t == norm_q:
+            return {"title": title, "romaji": _tidy_romaji(d.get("romaji", ""))}
+        ratio = difflib.SequenceMatcher(None, norm_q, norm_t).ratio()
+        if len(norm_q) >= 4 and norm_q in norm_t:
+            ratio = max(ratio, 0.8)
+        if best is None or ratio > best[0]:
+            best = (ratio, title, d.get("romaji", ""))
+    return {"title": best[1], "romaji": _tidy_romaji(best[2])} if best and best[0] >= min_ratio else None
+
+
+def _norm_jp(t: str) -> str:
+    return re.sub(r'[\s\W_]+', '', unicodedata.normalize('NFKC', t)).lower()
+
+
+_jp_index_cache: tuple[float, dict[str, str]] = (0.0, {})
+
+
+def _jp_lyrics_index() -> dict[str, str]:
+    """Normalized Japanese title -> library file key, from the wiki-derived
+    metadata (rebuilt whenever lib_meta.py rewrites the file)."""
+    global _jp_index_cache
+    try:
+        mtime = os.path.getmtime(LYRICS_META_PATH)
+    except OSError:
+        return {}
+    if mtime != _jp_index_cache[0]:
+        try:
+            with open(LYRICS_META_PATH, encoding="utf-8") as f:
+                meta = json.load(f)
+        except Exception:
+            return _jp_index_cache[1]
+        _jp_index_cache = (mtime, {_norm_jp(v["jp"]): k for k, v in meta.items() if v.get("jp")})
+    return _jp_index_cache[1]
+
+
+def _find_lyrics_for_title(title: str) -> dict | None:
+    """Matches a music bot's now-playing title (often Japanese) to library
+    lyrics: by Japanese title first, then strictly by romaji title — a
+    stricter ratio than get_lyrics, since posting unrequested wrong lyrics
+    is worse than posting none."""
+    base = re.sub(r'\s*[\(（\[【][^\)）\]】]*[\)）\]】]\s*', ' ', title).strip() or title
+    index = _jp_lyrics_index()
+    for cand in (title, base):
+        key = index.get(_norm_jp(cand))
+        if not key:
+            continue
+        try:
+            with open(os.path.join(LYRICS_LIBRARY_DIR, f"{key}.json"), encoding="utf-8") as f:
+                d = json.load(f)
+            return {"title": d.get("title", title), "romaji": _tidy_romaji(d.get("romaji", ""))}
+        except Exception:
+            continue
+    return _find_lyrics(base, min_ratio=0.85)
+
+
+def _tidy_romaji(text: str) -> str:
+    """Some older library entries (pre-dating the wiki scraper) have a
+    literal blank line between every single line rather than just between
+    stanzas — collapses any run of blank lines down to one newline."""
+    return re.sub(r'\n\s*\n+', '\n', text).strip()
+
+
+def _chunk_text(text: str, limit: int = 1900) -> list[str]:
+    chunks = []
+    remaining = text
+    while remaining:
+        if len(remaining) <= limit:
+            chunks.append(remaining)
+            break
+        split_at = remaining.rfind("\n", 0, limit)
+        if split_at == -1:
+            split_at = limit
+        chunks.append(remaining[:split_at])
+        remaining = remaining[split_at:].lstrip("\n")
+    return chunks
+
+
+TRANSCRIBER_URL = "http://127.0.0.1:8090/transcribe"
+TRANSCRIBER_PASSWORD_PATH = os.path.expanduser("~/transcriber/password")
+
+
+def _queue_transcription(drive_url: str, worker_name: str = "") -> str:
+    """Queues a Google Drive video on the Transcribe Queue for whichever remote PC
+    (currently: Afazha's) is connected, or warns if the named one isn't online."""
+    try:
+        key = open(TRANSCRIBER_PASSWORD_PATH).read().strip()
+    except Exception:
+        return "The transcription queue isn't set up on this box."
+    headers = {"X-Key": key, "Content-Type": "application/json"}
+    try:
+        req = urllib.request.Request(f"{TRANSCRIBER_URL}/api/jobs", headers=headers)
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            status = json.loads(resp.read())
+    except Exception as e:
+        return f"Couldn't reach the transcription queue: {e}"
+    worker = status.get("worker")
+    if worker_name:
+        if not worker or worker_name.lower() not in (worker.get("name") or "").lower():
+            if worker:
+                return f"No connected PC matches '{worker_name}' — only '{worker['name']}' is connected right now."
+            return f"No connected PC matches '{worker_name}' — nothing is connected to the queue right now."
+    payload = json.dumps({"url": drive_url, "runner": "remote"}).encode()
+    req = urllib.request.Request(f"{TRANSCRIBER_URL}/api/jobs", data=payload, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=10):
+            pass
+    except urllib.error.HTTPError as e:
+        try:
+            err = json.loads(e.read()).get("error", str(e))
+        except Exception:
+            err = str(e)
+        return f"Couldn't queue that: {err}"
+    except Exception as e:
+        return f"Couldn't queue that: {e}"
+    if not worker:
+        return "Queued it, but no PC is currently connected to pick it up — it'll sit waiting until one connects."
+    stale = (datetime.now(timezone.utc).timestamp() - (worker.get("last_seen") or 0)) > 120
+    if stale:
+        return f"Queued it for {worker['name']}, but that PC hasn't checked in in a while — it may not pick it up right away."
+    busy_note = " it's mid-job right now, so this one will start after" if worker.get("busy") else " it's idle, so this should start shortly"
+    return f"Queued it for {worker['name']} —{busy_note}."
 
 
 SKILL_INFO: dict[str, tuple[int, str]] = {
@@ -243,16 +681,19 @@ def get_model() -> genai.GenerativeModel:
     genai.configure(api_key=GEMINI_KEYS[_key_index])
     return genai.GenerativeModel(GEMINI_MODELS[_model_index])
 
-async def generate(prompt: str, timeout: int = 30) -> str:
+async def generate(prompt: str, timeout: int = 30, image: dict | None = None) -> str:
+    """image, when given, is a {"mime_type": ..., "data": <bytes>} part sent
+    alongside the text prompt — gemini-2.5/3.5-flash are both multimodal."""
     global _key_index, _model_index
     total_attempts = len(GEMINI_KEYS) * len(GEMINI_MODELS)
+    content = [prompt, image] if image else prompt
     for _ in range(total_attempts):
         try:
             m = get_model()
             response = await asyncio.get_event_loop().run_in_executor(
                 None,
                 lambda: m.generate_content(
-                    prompt,
+                    content,
                     request_options={"timeout": timeout},
                 ),
             )
@@ -271,6 +712,1311 @@ async def generate(prompt: str, timeout: int = 30) -> str:
     _key_index = 0
     _model_index = 0
     raise Exception("All Gemini API keys and models exhausted")
+
+#for AI-triggered backup start/stop
+CHIISAMA_TOOLS = Tool(function_declarations=[
+    FunctionDeclaration(
+        name="start_backup",
+        description=(
+            "Start a daily backup that saves every message posted in this Discord "
+            "channel from now on. Only call this when the user is clearly and "
+            "explicitly asking Chii-sama to start backing up / saving / archiving "
+            "messages in this channel."
+        ),
+        parameters={"type": "object", "properties": {}},
+    ),
+    FunctionDeclaration(
+        name="stop_backup",
+        description=(
+            "Stop the daily backup of messages in this channel. Only call this "
+            "when the user is clearly and explicitly asking Chii-sama to stop "
+            "backing up / saving / archiving messages in this channel."
+        ),
+        parameters={"type": "object", "properties": {}},
+    ),
+    FunctionDeclaration(
+        name="log_capability_gap",
+        description=(
+            "Log that the user asked Chii-sama to do something she cannot "
+            "currently do. Only call this for a clear, explicit, actionable "
+            "request that she genuinely has no existing feature/command for — "
+            "NOT for vague chit-chat, hypothetical questions, or anything "
+            "already covered by an existing command (backup, music, draw, "
+            "quest journal, dice/skill checks, etc.)."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "request_summary": {
+                    "type": "string",
+                    "description": "A short summary of what the user asked for.",
+                },
+                "improvement_note": {
+                    "type": "string",
+                    "description": "A short note on how this capability might be approached or implemented later.",
+                },
+            },
+            "required": ["request_summary", "improvement_note"],
+        },
+    ),
+    FunctionDeclaration(
+        name="draft_self_improvement",
+        description=(
+            "Draft (not apply) code for a new capability — for a gap "
+            "already logged via log_capability_gap, or one an admin "
+            "describes directly. This only writes a draft to a staging "
+            "file and DMs the admin about it for human review; it can "
+            "NEVER apply code to Chii-sama herself, restart her, or "
+            "commit/push anything. Only call this when an admin clearly "
+            "and explicitly asks her to draft/try to build/write code for "
+            "a specific missing capability — never for vague chit-chat."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "gap_summary": {
+                    "type": "string",
+                    "description": "What to try to build — the admin's own words, or a logged capability gap's summary.",
+                },
+                "approach": {
+                    "type": "string",
+                    "description": "Any steer the admin gave on how to approach it, if they gave one.",
+                },
+            },
+            "required": ["gap_summary"],
+        },
+    ),
+    FunctionDeclaration(
+        name="search_server_history",
+        description=(
+            "Search past backed-up messages in this server for something "
+            "specific — a file someone posted, a link, an announcement, or "
+            "something discussed before. Only call this when the user is "
+            "asking you to look back at history (e.g. 'didn't I post X', "
+            "'do you have the link for Y', 'what did we say about Z') and "
+            "you don't already know the answer from your knowledge base."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Short search query — keywords describing what to look for.",
+                },
+            },
+            "required": ["query"],
+        },
+    ),
+    FunctionDeclaration(
+        name="save_knowledge",
+        description=(
+            "Record a new or updated fact into your permanent knowledge base "
+            "for later recall — e.g. a new software build/link someone "
+            "shared, a correction to something you knew, a server "
+            "announcement, an event date. Only call this for a genuine, "
+            "concrete, factual statement worth remembering long-term — NOT "
+            "opinions, jokes, or vague chatter."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "topic": {
+                    "type": "string",
+                    "description": "Short topic slug, e.g. 'transcriber-app' or 'server-events'.",
+                },
+                "fact": {
+                    "type": "string",
+                    "description": "The concrete fact to remember, written plainly, including any exact URL/link involved.",
+                },
+            },
+            "required": ["topic", "fact"],
+        },
+    ),
+    FunctionDeclaration(
+        name="resolve_member_mention",
+        description=(
+            "Look up a real Discord member by name so you can properly "
+            "@-mention them in your reply. Call this whenever you need to "
+            "tag/ping a specific person by name (e.g. relaying something to "
+            "them, as opposed to just talking about them)."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "The person's name or nickname as used by the requester.",
+                },
+            },
+            "required": ["name"],
+        },
+    ),
+    FunctionDeclaration(
+        name="delete_message",
+        description=(
+            "Delete a specific message. Only call this when an admin has "
+            "replied directly to the message they want deleted and clearly "
+            "asked you to delete it."
+        ),
+        parameters={"type": "object", "properties": {}},
+    ),
+    FunctionDeclaration(
+        name="set_message_pin",
+        description=(
+            "Pin or unpin a specific message. Open to everyone. Only call "
+            "this when someone has replied directly to the message and "
+            "clearly asked you to pin or unpin it."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "pinned": {"type": "boolean", "description": "true to pin, false to unpin."},
+            },
+            "required": ["pinned"],
+        },
+    ),
+    FunctionDeclaration(
+        name="purge_messages",
+        description=(
+            "Bulk-delete the most recent messages in this channel (e.g. "
+            "clearing spam). Only call this when an admin clearly and "
+            "explicitly asks you to clear/purge/clean up recent messages."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer", "description": "How many recent messages to delete (max 100)."},
+            },
+            "required": ["count"],
+        },
+    ),
+    FunctionDeclaration(
+        name="manage_role",
+        description=(
+            "Add or remove an EXISTING role from a member (membership only — "
+            "this does NOT change the role's color/name). Only call this "
+            "when clearly and explicitly asked to give someone a role or "
+            "take a role away. Anyone can do this for a role with no real "
+            "permissions; a role that grants real permissions can only be "
+            "touched by a server admin (the code enforces this). If the "
+            "role doesn't exist yet, use create_role. To change an existing "
+            "role's color or name, use edit_role."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "member_name": {
+                    "type": "string",
+                    "description": "The member's name, or the literal word 'me' if the requester means themselves.",
+                },
+                "role_name": {
+                    "type": "string",
+                    "description": (
+                        "The exact or close role name. If removing a role from the "
+                        "requester and they just said 'my role' without naming it, "
+                        "pass the literal 'my role' here instead of asking them — it "
+                        "resolves automatically using their own current role(s)."
+                    ),
+                },
+                "action": {"type": "string", "enum": ["add", "remove"], "description": "Whether to add or remove the role."},
+            },
+            "required": ["member_name", "role_name", "action"],
+        },
+    ),
+    FunctionDeclaration(
+        name="create_role",
+        description=(
+            "Create a brand-new Discord role — always with no permissions "
+            "(purely cosmetic/organizational, never grants authority) — and "
+            "optionally give it to someone right away. Open to any member, "
+            "not just admins, since it can never grant real authority. Only "
+            "call this when clearly and explicitly asked to create a new "
+            "role that doesn't already exist. NEVER call this to fix, "
+            "change, or update the color/name of a role that already "
+            "exists — that's edit_role. Calling this on an existing role "
+            "name creates an unwanted duplicate."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "role_name": {"type": "string", "description": "Name for the new role."},
+                "color_hex": {
+                    "type": "string",
+                    "description": (
+                        "Hex color for the role, e.g. '#AB47BC'. If the request implies a "
+                        "color (a character, theme, vibe), give your best-guess hex for it. "
+                        "Omit if no color was implied."
+                    ),
+                },
+                "member_name": {
+                    "type": "string",
+                    "description": (
+                        "Who to give the new role to, by name. Use the literal word 'me' if "
+                        "the requester wants it for themselves. Omit entirely if no recipient "
+                        "was mentioned."
+                    ),
+                },
+                "hoist": {"type": "boolean", "description": "Show this role separately in the member list, if requested."},
+                "mentionable": {"type": "boolean", "description": "Let anyone @-mention this role, if requested."},
+            },
+            "required": ["role_name"],
+        },
+    ),
+    FunctionDeclaration(
+        name="edit_role",
+        description=(
+            "Change an EXISTING role's color, name, or display flags. Only "
+            "call this when asked to fix, change, update, or recolor a role "
+            "that already exists. Anyone can do this for a role with no "
+            "real permissions; a role that grants real permissions can only "
+            "be touched by a server admin (the code enforces this). NEVER "
+            "use create_role for this — that makes an unwanted duplicate "
+            "role instead of fixing the real one."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "role_name": {
+                    "type": "string",
+                    "description": (
+                        "The existing role to change. If the requester said "
+                        "'my role'/'my color' without naming the role, pass the "
+                        "literal 'my role' here instead of asking them which role "
+                        "they mean — it resolves automatically using whichever "
+                        "role(s) they currently have, and only asks back if they "
+                        "genuinely have more than one."
+                    ),
+                },
+                "new_color_hex": {"type": "string", "description": "New hex color, e.g. '#AB47BC', if requested."},
+                "new_name": {"type": "string", "description": "New name for the role, if requested."},
+                "hoist": {"type": "boolean", "description": "Show this role separately in the member list, if requested."},
+                "mentionable": {"type": "boolean", "description": "Let anyone @-mention this role, if requested."},
+            },
+            "required": ["role_name"],
+        },
+    ),
+    FunctionDeclaration(
+        name="delete_role",
+        description=(
+            "Permanently delete an existing role. Only call this when an "
+            "admin clearly and explicitly asks to delete/remove a role "
+            "entirely (not just remove it from one member — that's "
+            "manage_role). Roles with any real permissions will be refused "
+            "for safety."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "role_name": {
+                    "type": "string",
+                    "description": (
+                        "The role to delete. If the requester said 'my role' "
+                        "without naming it, pass the literal 'my role' here — "
+                        "it resolves automatically the same way edit_role does."
+                    ),
+                },
+            },
+            "required": ["role_name"],
+        },
+    ),
+    FunctionDeclaration(
+        name="create_channel",
+        description=(
+            "Create a new channel. Open to any member, not just admins. "
+            "Only call this when clearly and explicitly asked to create a "
+            "channel. Renaming an EXISTING channel (rename_channel) is also "
+            "open to everyone. Archiving or deleting one still requires an "
+            "admin (archive_channel/delete_channel)."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "channel_name": {"type": "string", "description": "Name for the new channel."},
+                "category_name": {"type": "string", "description": "Optional category to put it under, if mentioned — created if it doesn't exist yet."},
+                "channel_type": {"type": "string", "enum": ["text", "voice"], "description": "Defaults to text."},
+            },
+            "required": ["channel_name"],
+        },
+    ),
+    FunctionDeclaration(
+        name="rename_channel",
+        description=(
+            "Rename a channel and/or change its topic/description. Open to "
+            "everyone. Only call this when someone clearly and explicitly asks."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "new_name": {"type": "string", "description": "The new channel name, if requested."},
+                "new_topic": {"type": "string", "description": "The new channel topic/description, if requested."},
+                "channel_name": {"type": "string", "description": "Which channel to change, if not the current one."},
+            },
+        },
+    ),
+    FunctionDeclaration(
+        name="delete_channel",
+        description=(
+            "Permanently delete a channel. Only call this when an admin "
+            "clearly and explicitly names a specific channel to delete."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "channel_name": {"type": "string", "description": "The channel to delete — always required, never assume 'this channel'."},
+            },
+            "required": ["channel_name"],
+        },
+    ),
+    FunctionDeclaration(
+        name="set_channel_privacy",
+        description=(
+            "Make a channel private (hidden from everyone by default) or "
+            "public again. Open to everyone. Only call this when someone "
+            "clearly asks."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "private": {"type": "boolean", "description": "true to make it private, false to make it public again."},
+                "channel_name": {"type": "string", "description": "Which channel, if not the current one."},
+            },
+            "required": ["private"],
+        },
+    ),
+    FunctionDeclaration(
+        name="set_channel_slowmode",
+        description=(
+            "Set (or clear) a channel's slow-mode delay. Open to everyone. "
+            "Only call this when someone clearly asks to set/remove slow "
+            "mode or a message rate limit."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "seconds": {"type": "integer", "description": "Delay in seconds between messages per user (0 to disable). Max 21600."},
+                "channel_name": {"type": "string", "description": "Which channel, if not the current one."},
+            },
+            "required": ["seconds"],
+        },
+    ),
+    FunctionDeclaration(
+        name="archive_channel",
+        description=(
+            "Archive a text channel by moving it to an Archive category and "
+            "locking it from new messages. Only call this when an admin "
+            "clearly and explicitly asks you to archive a channel."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "channel_name": {"type": "string", "description": "Which channel to archive, if not the current one."},
+            },
+        },
+    ),
+    FunctionDeclaration(
+        name="edit_server_settings",
+        description=(
+            "Change server-wide settings: name, verification level, and/or "
+            "AFK voice channel. Open to everyone. Only call this when "
+            "someone clearly and explicitly asks to change one of these."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "new_name": {"type": "string", "description": "New server name, if requested."},
+                "verification_level": {
+                    "type": "string",
+                    "enum": ["none", "low", "medium", "high", "highest"],
+                    "description": "New verification level, if requested.",
+                },
+                "afk_channel_name": {"type": "string", "description": "Voice channel to set as the AFK channel, if requested."},
+            },
+        },
+    ),
+    FunctionDeclaration(
+        name="set_server_icon",
+        description=(
+            "Set the server icon. Open to everyone. With no image_url it "
+            "finds the picture itself: attached to the message, in the "
+            "message replied to, or the newest image posted in the channel "
+            "in the last 15 minutes — so 'make this the server pic' right "
+            "after someone posted an image just works. It center-crops to a "
+            "square; zoom (>1) crops in closer. For 'zoom it a bit (more)' "
+            "about the icon just set, call it again with reuse_last=true "
+            "and a bigger zoom."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "image_url": {"type": "string", "description": "Direct URL of the image (pasted by the user or from search_image). Leave empty to use the attached/replied/recently posted image."},
+                "zoom": {"type": "number", "description": "1 = whole picture (default). 'a little' ≈ 1.25, 'more' ≈ 1.5, 'a lot' ≈ 2. When re-zooming, go up from the previous value."},
+                "reuse_last": {"type": "boolean", "description": "True to re-crop the image used for the current icon (for 'zoom it more/less')."},
+            },
+        },
+    ),
+    FunctionDeclaration(
+        name="show_avatar",
+        description=(
+            "Get the direct, full-resolution image URL for the server's "
+            "current icon, or for a member's avatar. Open to everyone — "
+            "read-only. Call this when asked to show/display the server "
+            "icon or someone's avatar/pfp in good quality. Always include "
+            "the exact URL this returns verbatim in your reply so Discord "
+            "embeds the real image — never guess or retype it."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Leave empty (or say 'server'/'icon') for the server's icon, or give a member's name (or 'me') for their avatar."},
+            },
+        },
+    ),
+    FunctionDeclaration(
+        name="set_nickname",
+        description=(
+            "Change a member's server nickname, or reset it to their default "
+            "username. Only call this when clearly and explicitly asked. "
+            "Anyone can change their OWN nickname this way (use "
+            "member_name='me'); changing someone else's requires a server "
+            "admin — the code enforces this."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "member_name": {
+                    "type": "string",
+                    "description": "Whose nickname to change. Use the literal word 'me' if they mean themselves.",
+                },
+                "new_nickname": {
+                    "type": "string",
+                    "description": "The new nickname. Omit or leave empty to reset to their default name.",
+                },
+            },
+            "required": ["member_name"],
+        },
+    ),
+    FunctionDeclaration(
+        name="create_thread",
+        description=(
+            "Create a new discussion thread. Open to any member, not just "
+            "admins. Only call this when clearly and explicitly asked to "
+            "start a thread. Archiving, reopening, or deleting an EXISTING "
+            "thread still requires an admin."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "thread_name": {"type": "string", "description": "Name for the new thread."},
+                "channel_name": {"type": "string", "description": "Which channel to create it in, if not the current one."},
+            },
+            "required": ["thread_name"],
+        },
+    ),
+    FunctionDeclaration(
+        name="archive_thread",
+        description=(
+            "Archive the current thread. Open to everyone. Only call this "
+            "when someone is inside a thread and clearly asks you to "
+            "archive/close it."
+        ),
+        parameters={"type": "object", "properties": {}},
+    ),
+    FunctionDeclaration(
+        name="unarchive_thread",
+        description=(
+            "Reopen the current thread if it's archived. Open to everyone. "
+            "Only call this when someone is inside a thread and clearly "
+            "asks you to reopen/unarchive it."
+        ),
+        parameters={"type": "object", "properties": {}},
+    ),
+    FunctionDeclaration(
+        name="delete_thread",
+        description=(
+            "Permanently delete the current thread. Only call this when an "
+            "admin is inside a thread and clearly asks you to delete it "
+            "entirely (not just archive it)."
+        ),
+        parameters={"type": "object", "properties": {}},
+    ),
+    FunctionDeclaration(
+        name="create_invite",
+        description=(
+            "Create an invite link for this channel. Open to any member, "
+            "not just admins. Only call this when clearly and explicitly "
+            "asked for an invite link. Revoking an existing invite still "
+            "requires an admin (revoke_invite)."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "max_uses": {"type": "integer", "description": "Max number of times it can be used. Omit for unlimited."},
+                "max_age_hours": {"type": "integer", "description": "Hours until it expires. Omit for 24 hours."},
+            },
+        },
+    ),
+    FunctionDeclaration(
+        name="revoke_invite",
+        description=(
+            "Revoke/delete an existing invite link. Only call this when an "
+            "admin clearly and explicitly asks to revoke a specific invite, "
+            "giving its code or link."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "code_or_link": {"type": "string", "description": "The invite code or full invite link."},
+            },
+            "required": ["code_or_link"],
+        },
+    ),
+    FunctionDeclaration(
+        name="add_emoji",
+        description=(
+            "Add a custom emoji, either from the image attached to the "
+            "requester's message, or from an emoji.gg page URL found via "
+            "search_emoji_site. Open to any member, not just admins. Only "
+            "call this when clearly asked to add a custom emoji AND either "
+            "an image was attached or a specific emoji.gg result was "
+            "picked. Removing an existing emoji still requires an admin "
+            "(remove_emoji)."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "emoji_name": {"type": "string", "description": "Name for the new emoji (no spaces)."},
+                "emojigg_url": {
+                    "type": "string",
+                    "description": (
+                        "An emoji.gg page URL (https://emoji.gg/emoji/...) from a "
+                        "search_emoji_site result, if adding from there instead of "
+                        "an attachment. Never guess or invent this URL yourself."
+                    ),
+                },
+            },
+            "required": ["emoji_name"],
+        },
+    ),
+    FunctionDeclaration(
+        name="search_emoji_site",
+        description=(
+            "Search emoji.gg for a specific custom emoji by name/description "
+            "and get back real candidates (name + emoji.gg page URL). Call "
+            "this when asked to find/search for a specific emoji to add "
+            "(not for a general browse) — then call add_emoji with the best "
+            "match's emojigg_url to actually add it. Never guess or invent "
+            "an emoji.gg URL yourself."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "What to search for, e.g. 'cat laughing' or 'pepe sad'."},
+            },
+            "required": ["query"],
+        },
+    ),
+    FunctionDeclaration(
+        name="get_lyrics",
+        description=(
+            "Look up and post a Love Live! song's romaji lyrics from our "
+            "own lyrics library (mu's/Aqours/Nijigasaki/Liella!/Hasunosora/"
+            "Ikizurai-Bu!/School Idol Musical). Open to everyone. Call this "
+            "when asked for a specific song's lyrics. It posts the lyrics "
+            "directly to the channel itself (chunked if long) — never type "
+            "out, paraphrase, or guess lyrics yourself."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "The song title, e.g. 'Angelic Angel' or 'Aozora Jumping Heart'."},
+            },
+            "required": ["query"],
+        },
+    ),
+    FunctionDeclaration(
+        name="add_sticker",
+        description=(
+            "Add a sticker as a new server sticker, taken from the message "
+            "being replied to (not the requester's own message). Open to any "
+            "member. Only call this when someone replies to a message that "
+            "has a sticker on it and asks you to add/save/make it a server "
+            "sticker."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "sticker_name": {"type": "string", "description": "Name for the new sticker. Use the original sticker's name if none was given."},
+                "emoji_tag": {"type": "string", "description": "A single related emoji, if they mentioned one. Leave empty otherwise."},
+            },
+        },
+    ),
+    FunctionDeclaration(
+        name="remove_emoji",
+        description=(
+            "Remove an existing custom emoji by name. Only call this when an "
+            "admin clearly and explicitly asks to remove a custom emoji."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "emoji_name": {"type": "string", "description": "Name of the emoji to remove."},
+            },
+            "required": ["emoji_name"],
+        },
+    ),
+    FunctionDeclaration(
+        name="backfill_server_emojis",
+        description=(
+            "Scan this server's entire message history and collect every "
+            "custom emoji anyone has ever sent, adding them as our own "
+            "server emoji (or saving them for later if slots are full). "
+            "Safe to re-run — already-processed emoji are skipped. Runs in "
+            "the background and DMs the requester a summary when done. "
+            "Only call this when an admin clearly asks to backfill/collect "
+            "all past emoji from the server's history."
+        ),
+        parameters={"type": "object", "properties": {}},
+    ),
+    FunctionDeclaration(
+        name="create_webhook",
+        description=(
+            "Create a webhook for a channel. Open to everyone. Only call "
+            "this when someone clearly and explicitly asks for a webhook. "
+            "The resulting URL is a secret and is sent to the requester "
+            "privately — never state or guess at the URL yourself."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "webhook_name": {"type": "string", "description": "Name for the webhook."},
+                "channel_name": {"type": "string", "description": "Which channel it posts to, if not the current one."},
+            },
+            "required": ["webhook_name"],
+        },
+    ),
+    FunctionDeclaration(
+        name="delete_webhook",
+        description=(
+            "Delete an existing webhook by name. Only call this when an "
+            "admin clearly and explicitly asks to delete/remove a webhook."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "webhook_name": {"type": "string", "description": "Name of the webhook to delete."},
+                "channel_name": {"type": "string", "description": "Which channel it's in, if not the current one."},
+            },
+            "required": ["webhook_name"],
+        },
+    ),
+    FunctionDeclaration(
+        name="web_search",
+        description=(
+            "Search the real web for a specific real-world fact you don't "
+            "already know or aren't confident about (e.g. a character's "
+            "official color, a release date, current info). Use this instead "
+            "of guessing when asked to look something up, or when getting a "
+            "factual detail right actually matters."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "What to search for."},
+            },
+            "required": ["query"],
+        },
+    ),
+    FunctionDeclaration(
+        name="read_link",
+        description=(
+            "Fetch and read the actual content of a specific link — an "
+            "article, an X/Twitter post, an announcement page, etc. — so you "
+            "can explain, summarize, or figure out the context of it. Call "
+            "this whenever someone asks what a link is about/means, or asks "
+            "you to explain/summarize/figure out the context of a post, "
+            "whether the URL is in their own message or in the message "
+            "they're replying to. This actually reads the page server-side, "
+            "so it works even for X/Twitter links."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "The URL to read. Leave empty if it's in the message being replied to — it'll be found automatically."},
+            },
+        },
+    ),
+    FunctionDeclaration(
+        name="list_lovelive_concerts",
+        description=(
+            "Look up the concert/release list for a Love Live! sub-series "
+            "from lovelive-es.blogspot.com (a fan resource site), returning "
+            "each concert's title and post link in order. Call this first "
+            "when asked to find/fetch the link/resources for a specific "
+            "numbered Love Live! live/concert (e.g. 'day 2 of 2nd hasunosora "
+            "live', '3rd liella live'), then call read_link on whichever "
+            "returned link's title matches the ordinal/name asked for, to "
+            "get that concert's actual download links. Cross-series events "
+            "(Love Live! Fest, Asia Tour, COUNTDOWN, Unit Koushien) are under "
+            "series 'Love Live! Series'."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "series": {
+                    "type": "string",
+                    "description": (
+                        "Which sub-series: 'Hasunosora', 'Aqours', "
+                        "'Nijigasaki', 'Liella', 'muse' (μ's), or 'Bluebird' "
+                        "(aka 'Ikizurai-Bu!'/'Ikizulive' — a separate, newer "
+                        "sub-series, NOT Hasunosora), or 'Love Live! Series' "
+                        "for cross-series events like Love Live! Fest. Pass the term exactly "
+                        "as the user said it (e.g. 'ikizulive') — don't "
+                        "translate or guess which franchise it means "
+                        "yourself, the tool resolves aliases on its own."
+                    ),
+                },
+                "concert": {
+                    "type": "string",
+                    "description": "The specific concert asked about, in the user's words minus the day (e.g. '15th Anniversary Love Live! Fest', '2nd live'). Used to also search the site for posts newer than the list.",
+                },
+            },
+            "required": ["series"],
+        },
+    ),
+    FunctionDeclaration(
+        name="search_lovelive_site",
+        description=(
+            "Search lovelive-es.blogspot.com's own post search for a Love "
+            "Live! concert/release by name (e.g. '15th Anniversary Love Live! "
+            "Fest', 'Unit Koushien 2024') and get title | post link | date | "
+            "labels for each matching post. Use it when list_lovelive_concerts "
+            "doesn't have the concert (that list lags behind brand-new posts) "
+            "or the event isn't tied to one sub-series; then call read_link "
+            "on the matching post to get the actual download links."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Short search words for the concert, e.g. '15th Anniversary Fest' (English titles as the site uses them)."},
+            },
+            "required": ["query"],
+        },
+    ),
+    FunctionDeclaration(
+        name="search_image",
+        description=(
+            "Search the web for real images matching a description (art, "
+            "photos, official art of a character, etc.) and get back direct "
+            "image URLs. Use this when asked to find a picture/art/photo of "
+            "something — never guess or make up an image URL yourself. The "
+            "result gives a few candidates with descriptions; pick the one "
+            "that best matches what was actually asked for."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "What to search for, e.g. 'Hinoshita Kaho official art'."},
+            },
+            "required": ["query"],
+        },
+    ),
+    FunctionDeclaration(
+        name="transcribe_video",
+        description=(
+            "Queue a Google Drive video link on the Transcribe Queue so a "
+            "connected PC transcribes it to Japanese subtitles. Open to "
+            "everyone. Call this when anyone asks you to transcribe a video "
+            "or get subtitles for a Drive link."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "drive_link": {"type": "string", "description": "The Google Drive video link to transcribe."},
+                "worker_name": {
+                    "type": "string",
+                    "description": (
+                        "Whose PC to run it on, if they named one (e.g. 'afazha'). "
+                        "Leave empty if they didn't specify."
+                    ),
+                },
+            },
+            "required": ["drive_link"],
+        },
+    ),
+    FunctionDeclaration(
+        name="create_event",
+        description=(
+            "Create a scheduled server event. Open to everyone. Only call "
+            "this when someone clearly asks to schedule one."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Event name."},
+                "start_time_iso": {
+                    "type": "string",
+                    "description": (
+                        "Start time in ISO 8601 UTC, e.g. '2026-11-02T19:00:00Z'. Convert "
+                        "any relative/natural time the admin gives using the current "
+                        "datetime already provided in context."
+                    ),
+                },
+                "description": {"type": "string", "description": "Event description, if given."},
+                "channel_name": {"type": "string", "description": "A voice channel to host it in, if mentioned."},
+                "location": {"type": "string", "description": "Where it happens, if not in a voice channel (e.g. 'the park')."},
+                "duration_hours": {"type": "integer", "description": "How many hours long. Defaults to 2."},
+            },
+            "required": ["name", "start_time_iso"],
+        },
+    ),
+    FunctionDeclaration(
+        name="edit_event",
+        description=(
+            "Change an existing scheduled event's name, time, or "
+            "description. Open to everyone. Only call this when someone "
+            "clearly asks to change a specific existing event."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "event_name": {"type": "string", "description": "The existing event to change."},
+                "new_name": {"type": "string"},
+                "new_start_time_iso": {"type": "string", "description": "New start time in ISO 8601 UTC, if requested."},
+                "new_description": {"type": "string"},
+            },
+            "required": ["event_name"],
+        },
+    ),
+    FunctionDeclaration(
+        name="cancel_event",
+        description=(
+            "Cancel/delete an existing scheduled event. Only call this when "
+            "an admin clearly asks to cancel a specific event."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "event_name": {"type": "string", "description": "The event to cancel."},
+            },
+            "required": ["event_name"],
+        },
+    ),
+    FunctionDeclaration(
+        name="check_audit_log",
+        description=(
+            "Look up recent server audit log entries — who did what (e.g. "
+            "who deleted a channel, who kicked someone). Read-only. Call "
+            "this for 'who did X' / 'check the audit log' requests."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "A name or action to filter by, if given."},
+                "limit": {"type": "integer", "description": "How many recent entries to check, default 10, max 25."},
+            },
+        },
+    ),
+])
+
+
+async def generate_with_tools(contents, tools, timeout: int = 30):
+    """Like generate(), but tool-aware: returns the raw genai response object
+    (not .text) so the caller can check for a function_call part."""
+    global _key_index, _model_index
+    total_attempts = len(GEMINI_KEYS) * len(GEMINI_MODELS)
+    for _ in range(total_attempts):
+        for retry in range(2):
+            try:
+                genai.configure(api_key=GEMINI_KEYS[_key_index])
+                m = genai.GenerativeModel(GEMINI_MODELS[_model_index], tools=tools)
+                response = await asyncio.get_event_loop().run_in_executor(
+                    None,
+                    lambda: m.generate_content(contents, request_options={"timeout": timeout}),
+                )
+                return response
+            except Exception as e:
+                err_str = str(e)
+                # Transient server-side hiccups (deadline/unavailable) are worth a quick
+                # same-key retry before burning a key-rotation slot on them.
+                transient = (
+                    "504" in err_str or "503" in err_str
+                    or "deadline exceeded" in err_str.lower()
+                    or "unavailable" in err_str.lower()
+                )
+                if transient and retry == 0:
+                    print(f"[Gemini] Transient error, retrying same key: {err_str[:100]}")
+                    await asyncio.sleep(1.5)
+                    continue
+                # "thought_signature" errors happen when re-sending a model-generated
+                # function_call back to a Gemini 3.x "thinking" model — the deprecated
+                # SDK doesn't preserve the required signature. Treat as rotatable, same
+                # as a quota error, rather than crashing the whole conversation.
+                if "429" in err_str or "quota" in err_str.lower() or "thought_signature" in err_str or transient:
+                    _key_index += 1
+                    if _key_index >= len(GEMINI_KEYS):
+                        _key_index = 0
+                        _model_index = (_model_index + 1) % len(GEMINI_MODELS)
+                        print(f"[Gemini] All keys exhausted on current model, switching to {GEMINI_MODELS[_model_index]}")
+                    else:
+                        print(f"[Gemini] Key exhausted or incompatible, switching to key {_key_index + 1}")
+                    break
+                else:
+                    raise
+    _key_index = 0
+    _model_index = 0
+    raise Exception("All Gemini API keys and models exhausted")
+
+
+def _get_function_call(response):
+    try:
+        for part in response.candidates[0].content.parts:
+            if part.function_call and part.function_call.name:
+                return part.function_call
+    except Exception:
+        pass
+    return None
+
+
+def _get_response_text(response) -> str:
+    try:
+        return response.text
+    except Exception:
+        parts = response.candidates[0].content.parts
+        return "".join(getattr(p, "text", "") for p in parts)
+
+#for AI-triggered capability-gap notes
+CAPABILITY_NOTES_PATH = os.path.join(BACKUP_DIR, "..", "notes", "capability_gaps.md")
+
+def _log_capability_gap(message: discord.Message, request_summary: str, improvement_note: str):
+    os.makedirs(os.path.dirname(CAPABILITY_NOTES_PATH), exist_ok=True)
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    channel_name = getattr(message.channel, "name", str(message.channel.id))
+    entry = (
+        f"## {timestamp} — #{channel_name} (requested by {message.author.display_name})\n"
+        f"**Request:** {request_summary}\n"
+        f"**Note:** {improvement_note}\n\n"
+    )
+    try:
+        with open(CAPABILITY_NOTES_PATH, "a", encoding="utf-8") as f:
+            f.write(entry)
+    except Exception as e:
+        print(f"[CapabilityGap ERROR] failed to write note: {e}")
+
+#for Chii-sama drafting (never applying) code for her own capability gaps
+STAGED_FEATURES_DIR = os.path.join(BACKUP_DIR, "..", "staged_features")
+
+_SELF_IMPROVEMENT_STYLE_EXAMPLES = '''
+Example 1 -- editing something that already exists, with a permission guard:
+
+FunctionDeclaration(
+    name="edit_role",
+    description="Change an EXISTING role's color, name, or display flags...",
+    parameters={
+        "type": "object",
+        "properties": {
+            "role_name": {"type": "string", "description": "The existing role to change."},
+            "new_color_hex": {"type": "string", "description": "New hex color, e.g. '#AB47BC', if requested."},
+        },
+        "required": ["role_name"],
+    },
+)
+
+Dispatch branch:
+elif fn_call.name == "edit_role":
+    args = dict(fn_call.args)
+    role_name = args.get("role_name", "")
+    role = discord.utils.find(
+        lambda r: r.name.lower() == role_name.lower(), message.guild.roles
+    ) or discord.utils.find(
+        lambda r: role_name.lower() in r.name.lower(), message.guild.roles
+    )
+    if not role:
+        result_message = "Couldn't find that role."
+    elif role.permissions.value != 0 and not is_admin:
+        result_message = f"Permission denied: '{role.name}' grants real permissions -- only server admins can edit it."
+    else:
+        try:
+            edit_kwargs = {}
+            new_color_hex = args.get("new_color_hex")
+            if new_color_hex:
+                edit_kwargs["color"] = discord.Color(int(new_color_hex.lstrip("#"), 16))
+            await role.edit(**edit_kwargs)
+            result_message = f"Updated role '{role.name}'."
+        except Exception as e:
+            result_message = f"Couldn't edit that role: {e}"
+
+Example 2 -- creating something new, open to everyone, with auto-created dependencies:
+
+FunctionDeclaration(
+    name="create_channel",
+    description="Create a new channel. Open to any member, not just admins...",
+    parameters={
+        "type": "object",
+        "properties": {
+            "channel_name": {"type": "string", "description": "Name for the new channel."},
+            "category_name": {"type": "string", "description": "Optional category, created if missing."},
+        },
+        "required": ["channel_name"],
+    },
+)
+
+Dispatch branch:
+elif fn_call.name == "create_channel":
+    args = dict(fn_call.args)
+    try:
+        category = None
+        category_name = args.get("category_name")
+        if category_name:
+            category = discord.utils.find(
+                lambda c: c.name.lower() == category_name.lower(), message.guild.categories
+            )
+            if not category:
+                category = await message.guild.create_category(category_name)
+        new_channel = await message.guild.create_text_channel(
+            args.get("channel_name", "new-channel"), category=category
+        )
+        result_message = f"Created channel {new_channel.mention}."
+    except Exception as e:
+        result_message = f"Couldn't create that channel: {e}"
+'''.strip()
+
+
+async def _draft_self_improvement(message: discord.Message, gap_summary: str, approach: str) -> str:
+    """Drafts (never applies) code for a new Chii-sama tool via a dedicated
+    one-shot Gemini call. Writes the raw draft to a staging file and DMs the
+    requester -- bot.py is never touched, nothing is restarted or committed."""
+    prompt = (
+        "You are drafting a NEW tool for a Discord bot called Chii-sama, built "
+        "on Python discord.py + Gemini function-calling. Study these two real "
+        "examples of the bot's existing style:\n\n"
+        f"{_SELF_IMPROVEMENT_STYLE_EXAMPLES}\n\n"
+        f"Now draft a new tool for this request:\n"
+        f"Gap: {gap_summary}\n"
+        + (f"Suggested approach: {approach}\n" if approach else "")
+        + "\nHard rules, never break these:\n"
+        "- NEVER touch kick/ban/timeout in any form.\n"
+        "- NEVER use subprocess, os.system, eval, exec, or file-system access "
+        "outside the bot's existing notes/knowledge/backups/staged_features dirs.\n"
+        "- NEVER read, log, or embed any API key, token, or secret.\n"
+        "- NEVER modify or remove an existing tool -- only add a new one.\n"
+        "- Wrap every Discord API call in try/except, returning a short, "
+        "friendly result_message string on failure, matching the examples.\n"
+        "- Gate any mutating/destructive action behind 'if not is_admin: "
+        "result_message = \"Permission denied: ...\"', same as the examples, "
+        "unless the action is clearly read-only and harmless.\n\n"
+        "Respond with ONLY a JSON object (no markdown fences, no extra text) "
+        "with exactly these keys: "
+        "\"tool_name\" (string), "
+        "\"function_declaration_code\" (the FunctionDeclaration(...) python literal, as a string), "
+        "\"dispatch_code\" (the 'elif fn_call.name == ...:' branch body, as a string), "
+        "\"helper_function_code\" (a standalone helper function if useful, else empty string), "
+        "\"addressing_note_line\" (one sentence for the bot's system-prompt instructions on when to call it), "
+        "\"explanation\" (what it does and any caveats, for a human reviewer), "
+        "\"risk_level\" (exactly one of \"low\", \"medium\", \"high\")."
+    )
+    try:
+        raw = await generate(prompt, timeout=60)
+    except Exception as e:
+        return f"Couldn't draft that — the model call failed: {e}"
+
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip())
+    try:
+        draft = json.loads(cleaned)
+    except Exception:
+        match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+        if not match:
+            return "Couldn't parse a draft out of that — the model didn't return usable JSON."
+        try:
+            draft = json.loads(match.group(0))
+        except Exception as e:
+            return f"Couldn't parse a draft out of that: {e}"
+
+    os.makedirs(STAGED_FEATURES_DIR, exist_ok=True)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    slug = re.sub(r"[^a-z0-9]+", "-", gap_summary.lower()).strip("-")[:40] or "gap"
+    path = os.path.join(STAGED_FEATURES_DIR, f"{timestamp}_{slug}.md")
+
+    content = (
+        f"# DRAFTED BY CHII-SAMA — NOT APPLIED — NEEDS HUMAN REVIEW\n\n"
+        f"**Requested by:** {message.author.display_name}\n"
+        f"**Gap:** {gap_summary}\n"
+        + (f"**Approach given:** {approach}\n" if approach else "")
+        + f"**Self-assessed risk:** {draft.get('risk_level', 'unknown')}\n\n"
+        f"## Explanation\n{draft.get('explanation', '(none given)')}\n\n"
+        f"## tool_name\n{draft.get('tool_name', '(none given)')}\n\n"
+        f"## FunctionDeclaration\n```python\n{draft.get('function_declaration_code', '')}\n```\n\n"
+        f"## Dispatch branch\n```python\n{draft.get('dispatch_code', '')}\n```\n\n"
+        + (f"## Helper function\n```python\n{draft.get('helper_function_code')}\n```\n\n" if draft.get('helper_function_code') else "")
+        + f"## Suggested addressing_note line\n{draft.get('addressing_note_line', '(none given)')}\n"
+    )
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+    except Exception as e:
+        return f"Drafted it but couldn't save the file: {e}"
+
+    risk = draft.get("risk_level", "unknown")
+    tool_name = draft.get("tool_name", "a new tool")
+    try:
+        await message.author.send(
+            f"Drafted **{tool_name}** for: \"{gap_summary}\"\n"
+            f"Self-assessed risk: **{risk}**\n"
+            f"Saved on the server at: `{path}`\n\n"
+            "This is only a draft — I can't apply code changes to myself. "
+            "Have it reviewed (and tested, and deployed) by a human before it's real."
+        )
+        return f"Drafted something for that (risk: {risk}) — sent you the details in a DM. I can't apply changes to myself, so have it reviewed before it's real."
+    except Exception:
+        return f"Drafted something for that (risk: {risk}), saved at `{path}` on the server, but couldn't DM you — I can't apply changes to myself, so have it reviewed before it's real."
+
+#for Chii-sama's self-updating knowledge base
+def _save_knowledge(topic: str, fact: str):
+    safe_topic = re.sub(r'[^a-z0-9]+', '-', topic.lower()).strip('-') or "general"
+    path = os.path.join(KNOWLEDGE_DIR, f"{safe_topic}.md")
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    try:
+        if not os.path.exists(path):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(f"# {topic}\n\n")
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"- [{timestamp}] {fact}\n")
+    except Exception as e:
+        print(f"[Knowledge ERROR] failed to save {safe_topic}: {e}")
+
+
+def _load_relevant_knowledge(query_text: str, max_files: int = 3, max_chars: int = 3000) -> str:
+    query_tokens = _tokenize(query_text)
+    if not query_tokens:
+        return ""
+    scored = []
+    try:
+        filenames = [f for f in os.listdir(KNOWLEDGE_DIR) if f.endswith(".md")]
+    except Exception:
+        return ""
+    for filename in filenames:
+        path = os.path.join(KNOWLEDGE_DIR, filename)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                content = f.read()
+        except Exception:
+            continue
+        haystack_tokens = _tokenize(filename) | _tokenize(content)
+        score = len(query_tokens & haystack_tokens)
+        if score > 0:
+            scored.append((score, filename, content))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    blocks = []
+    total = 0
+    for _, filename, content in scored[:max_files]:
+        block = f"--- {filename} ---\n{content.strip()}\n"
+        if total + len(block) > max_chars:
+            break
+        blocks.append(block)
+        total += len(block)
+    return "\n".join(blocks)
+
+
+def _search_server_history(guild_id: int, query: str, limit: int = 5) -> list[dict]:
+    query_tokens = _tokenize(query)
+    if not query_tokens:
+        return []
+    channel_ids = database.get_backup_channels_for_guild(guild_id)
+    scored = []
+    for channel_id in channel_ids:
+        channel_dir = os.path.join(BACKUP_DIR, str(channel_id))
+        if not os.path.isdir(channel_dir):
+            continue
+        try:
+            day_files = [f for f in os.listdir(channel_dir) if f.endswith(".json")]
+        except Exception:
+            continue
+        for day_file in day_files:
+            try:
+                with open(os.path.join(channel_dir, day_file), "r", encoding="utf-8") as f:
+                    records = json.load(f)
+            except Exception:
+                continue
+            for record in records:
+                haystack = record.get("content", "") + " " + " ".join(
+                    a.get("filename", "") for a in record.get("attachments", [])
+                )
+                score = len(query_tokens & _tokenize(haystack))
+                if score > 0:
+                    scored.append((score, record.get("created_at", ""), channel_id, record))
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    results = []
+    for _, _, channel_id, record in scored[:limit]:
+        results.append({
+            "channel_id": channel_id,
+            "author_name": record.get("author_name", "Unknown"),
+            "created_at": record.get("created_at", ""),
+            "content": record.get("content", ""),
+            "attachments": record.get("attachments", []),
+        })
+    return results
+
+
+async def _resolve_member(guild: discord.Guild, name: str) -> dict | None:
+    """Scans backup records for this guild for an author_name matching `name`
+    (exact match preferred, then substring), then confirms current membership
+    via guild.fetch_member (a direct REST call — works without the privileged
+    Members intent). Returns {"id", "mention", "display_name"} or None."""
+    mention_match = re.match(r"^<@!?(\d+)>$", name.strip())
+    if mention_match:
+        try:
+            member = await guild.fetch_member(int(mention_match.group(1)))
+            return {"id": member.id, "mention": member.mention, "display_name": member.display_name}
+        except Exception:
+            return None
+    name_lower = name.lower().strip().lstrip('@')
+    if not name_lower:
+        return None
+    candidates: dict[int, str] = {}
+    for channel_id in database.get_backup_channels_for_guild(guild.id):
+        channel_dir = os.path.join(BACKUP_DIR, str(channel_id))
+        if not os.path.isdir(channel_dir):
+            continue
+        try:
+            day_files = [f for f in os.listdir(channel_dir) if f.endswith(".json")]
+        except Exception:
+            continue
+        for day_file in day_files:
+            try:
+                with open(os.path.join(channel_dir, day_file), "r", encoding="utf-8") as f:
+                    records = json.load(f)
+            except Exception:
+                continue
+            for record in records:
+                author_name = record.get("author_name", "")
+                author_id = record.get("author_id")
+                if author_id is not None and name_lower in author_name.lower():
+                    candidates[author_id] = author_name
+
+    exact_ids = [uid for uid, n in candidates.items() if n.lower() == name_lower]
+    other_ids = [uid for uid in candidates if uid not in exact_ids]
+    for uid in exact_ids + other_ids:
+        try:
+            member = await guild.fetch_member(uid)
+            return {"id": member.id, "mention": member.mention, "display_name": member.display_name}
+        except Exception:
+            continue
+    return None
+
+
+MY_ROLE_PHRASES = ("me", "my role", "myself", "my own role", "my current role")
+
+
+def _resolve_my_role(message: discord.Message) -> tuple[discord.Role | None, str]:
+    """Resolves 'my role'/'my color' (no specific role named) to the
+    requester's own role, when unambiguous. Returns (role, error_message) —
+    exactly one of the two is ever set."""
+    non_default = [r for r in message.author.roles if not r.is_default()]
+    if not non_default:
+        return None, "You don't have any role yet — ask someone to give you one first."
+    if len(non_default) > 1:
+        names = ", ".join(r.name for r in non_default)
+        return None, f"You have more than one role ({names}) — which one do you mean?"
+    return non_default[0], ""
 
 # CHITOSE_SYSTEM = (
 #     'You are Chitose Karasuma from the anime "Girlish Number." '
@@ -413,16 +2159,243 @@ NEWS_PATTERN = re.compile(r'\bnews\b|headline|berita|kabar', re.IGNORECASE)
 LAST_BOT_MESSAGE: dict[int, tuple[str, float]] = {}  # channel_id -> (content, timestamp)
 FOLLOWUP_WINDOW = 60  # seconds
 
-GUILD_ID = 184915565511442432
+GUILD_IDS = [184915565511442432, 815841442584592406]  # Ace & Deuce, Helixandria
+
+#for daily channel backup
+def _backup_file_path(channel_id: int, day: str) -> str:
+    channel_dir = os.path.join(BACKUP_DIR, str(channel_id))
+    os.makedirs(channel_dir, exist_ok=True)
+    return os.path.join(channel_dir, f"{day}.json")
+
+
+def _message_backup_record(message: discord.Message) -> dict:
+    return {
+        "message_id": message.id,
+        "author_id": message.author.id,
+        "author_name": message.author.display_name,
+        "content": message.content,
+        "created_at": message.created_at.isoformat(),
+        "attachments": [
+            {"filename": a.filename, "url": a.url} for a in message.attachments
+        ],
+    }
+
+
+def _append_backup_record(channel_id: int, record: dict):
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    path = _backup_file_path(channel_id, day)
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        else:
+            data = []
+        data.append(record)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"[Backup ERROR] failed to append record for channel {channel_id}: {e}")
+
+
+def backup_capture(message: discord.Message):
+    status = database.get_backup_status(message.channel.id)
+    if not status or not status[3]:  # not configured, or enabled == 0
+        return
+    _append_backup_record(message.channel.id, _message_backup_record(message))
+
+
+async def _process_collected_emoji(
+    guild: discord.Guild, animated: bool, name: str, source_id: int,
+    seen_by: int, channel_id: int,
+) -> str:
+    """Tries to add one remote custom emoji as our own guild emoji; saves it
+    to disk + the DB for later if slots are full. discord.py updates
+    guild.emojis synchronously on a successful create, so re-counting it
+    fresh each call is accurate even across a fast backfill loop. Returns
+    one of: already_seen, skipped_own_emoji, skipped_duplicate_name, added,
+    overflow, failed."""
+    if database.get_collected_emoji(source_id):
+        return "already_seen"
+    if any(e.id == source_id for e in guild.emojis):
+        return "skipped_own_emoji"
+    seen_at = datetime.now(timezone.utc).isoformat()
+    if database.is_emoji_name_taken(name):
+        database.record_collected_emoji(
+            source_id, name, animated, "skipped_duplicate_name", None, None, seen_at, seen_by, channel_id
+        )
+        return "skipped_duplicate_name"
+    ext = "gif" if animated else "png"
+    url = f"https://cdn.discordapp.com/emojis/{source_id}.{ext}"
+    try:
+        image_bytes = await asyncio.get_event_loop().run_in_executor(None, lambda: _download_image(url))
+    except Exception as e:
+        print(f"[EmojiCollect] download failed for {source_id} ({name}): {e}")
+        return "failed"
+    limit = guild.emoji_limit
+    current = sum(1 for e in guild.emojis if e.animated == animated)
+    if current < limit:
+        try:
+            new_emoji = await guild.create_custom_emoji(name=name, image=image_bytes)
+            database.record_collected_emoji(
+                source_id, name, animated, "added", new_emoji.id, None, seen_at, seen_by, channel_id
+            )
+            return "added"
+        except Exception as e:
+            print(f"[EmojiCollect] create failed for {source_id} ({name}): {e}")
+            # fall through to overflow so the emoji isn't lost
+    try:
+        os.makedirs(EMOJI_OVERFLOW_DIR, exist_ok=True)
+        file_path = os.path.join(EMOJI_OVERFLOW_DIR, f"{source_id}_{name}.{ext}")
+        with open(file_path, "wb") as f:
+            f.write(image_bytes)
+        database.record_collected_emoji(
+            source_id, name, animated, "overflow", None, file_path, seen_at, seen_by, channel_id
+        )
+        return "overflow"
+    except Exception as e:
+        print(f"[EmojiCollect] overflow save failed for {source_id} ({name}): {e}")
+        return "failed"
+
+
+async def _add_emoji_from_bytes(
+    guild: discord.Guild, animated: bool, name: str, source_id: int,
+    seen_by: int, channel_id: int, image_bytes: bytes,
+) -> str:
+    """Same add-or-overflow policy as _process_collected_emoji, but for an
+    emoji already fetched from a non-Discord source (emoji.gg) — there's no
+    Discord CDN URL to construct and download internally here."""
+    if database.get_collected_emoji(source_id):
+        return "already_seen"
+    if any(e.id == source_id for e in guild.emojis):
+        return "skipped_own_emoji"
+    seen_at = datetime.now(timezone.utc).isoformat()
+    if database.is_emoji_name_taken(name):
+        database.record_collected_emoji(
+            source_id, name, animated, "skipped_duplicate_name", None, None, seen_at, seen_by, channel_id
+        )
+        return "skipped_duplicate_name"
+    limit = guild.emoji_limit
+    current = sum(1 for e in guild.emojis if e.animated == animated)
+    if current < limit:
+        try:
+            new_emoji = await guild.create_custom_emoji(name=name, image=image_bytes)
+            database.record_collected_emoji(
+                source_id, name, animated, "added", new_emoji.id, None, seen_at, seen_by, channel_id
+            )
+            return "added"
+        except Exception as e:
+            print(f"[EmojiCollect] create failed for {source_id} ({name}): {e}")
+    try:
+        os.makedirs(EMOJI_OVERFLOW_DIR, exist_ok=True)
+        ext = "gif" if animated else "png"
+        file_path = os.path.join(EMOJI_OVERFLOW_DIR, f"{source_id}_{name}.{ext}")
+        with open(file_path, "wb") as f:
+            f.write(image_bytes)
+        database.record_collected_emoji(
+            source_id, name, animated, "overflow", None, file_path, seen_at, seen_by, channel_id
+        )
+        return "overflow"
+    except Exception as e:
+        print(f"[EmojiCollect] overflow save failed for {source_id} ({name}): {e}")
+        return "failed"
+
+
+async def _collect_emojis_from_message(message: discord.Message):
+    """Silent, fire-and-forget: no reply, no typing indicator. Only runs for
+    Egao no Tensai Team, and only on custom emoji written in message text
+    (not reactions, not plain Unicode emoji — those can't be added as a
+    guild emoji at all)."""
+    if not message.guild or message.guild.id != EMOJI_COLLECT_GUILD_ID:
+        return
+    for m in CUSTOM_EMOJI_RE.finditer(message.content or ""):
+        animated = bool(m.group(1))
+        name = m.group(2)
+        source_id = int(m.group(3))
+        try:
+            await _process_collected_emoji(
+                message.guild, animated, name, source_id, message.author.id, message.channel.id
+            )
+        except Exception as e:
+            print(f"[EmojiCollect ERROR] {source_id} ({name}): {e}")
+
+
+async def _backfill_server_emojis(guild: discord.Guild, requester: discord.abc.User):
+    """Scans every text channel + thread's full history for remote custom
+    emoji and runs them through the same collector as the live hook. Safe
+    to re-run (dedup is by source emoji id). Background task — DMs the
+    requester a summary when done instead of posting in-channel."""
+    stats: dict[str, int] = {}
+    channels_to_scan = list(guild.text_channels)
+    for tc in guild.text_channels:
+        try:
+            channels_to_scan.extend(tc.threads)
+            async for arch in tc.archived_threads(limit=None):
+                channels_to_scan.append(arch)
+        except Exception as e:
+            print(f"[EmojiBackfill] couldn't list threads for {tc.name}: {e}")
+    for channel in channels_to_scan:
+        try:
+            async for msg in channel.history(limit=None, oldest_first=True):
+                if msg.author.bot:
+                    continue
+                for m in CUSTOM_EMOJI_RE.finditer(msg.content or ""):
+                    animated = bool(m.group(1))
+                    name = m.group(2)
+                    source_id = int(m.group(3))
+                    try:
+                        outcome = await _process_collected_emoji(
+                            guild, animated, name, source_id, msg.author.id, channel.id
+                        )
+                        stats[outcome] = stats.get(outcome, 0) + 1
+                        if outcome == "added":
+                            await asyncio.sleep(1)  # be gentle with the API during bulk creation
+                    except Exception as e:
+                        print(f"[EmojiBackfill ERROR] {source_id} ({name}): {e}")
+                        stats["failed"] = stats.get("failed", 0) + 1
+        except Exception as e:
+            print(f"[EmojiBackfill ERROR] channel {getattr(channel, 'name', channel)}: {e}")
+    summary = (
+        f"Emoji backfill done for {guild.name}.\n"
+        f"Added: {stats.get('added', 0)}\n"
+        f"Saved for later (slots full): {stats.get('overflow', 0)}\n"
+        f"Skipped (name already taken): {stats.get('skipped_duplicate_name', 0)}\n"
+        f"Already our own emoji: {stats.get('skipped_own_emoji', 0)}\n"
+        f"Already processed before: {stats.get('already_seen', 0)}\n"
+        f"Failed: {stats.get('failed', 0)}"
+    )
+    try:
+        await requester.send(summary)
+    except Exception:
+        print(f"[EmojiBackfill] Couldn't DM summary, logging instead:\n{summary}")
+
+
+@tasks.loop(time=dtime(hour=0, minute=5, tzinfo=timezone.utc))
+async def backup_rollover():
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    for channel_id, guild_id in database.get_enabled_backup_channels():
+        try:
+            _backup_file_path(channel_id, today)
+            print(f"[Backup] rollover ok for channel {channel_id}, day {today}")
+        except Exception as e:
+            print(f"[Backup ERROR] rollover failed for channel {channel_id}: {e}")
+
+
+@backup_rollover.before_loop
+async def before_backup_rollover():
+    await bot.wait_until_ready()
+
 
 @bot.event
 async def on_ready():
     database.init_db()
     await bot.load_extension("music")
-    if GUILD_ID:
-        guild = discord.Object(id=GUILD_ID)
-        bot.tree.copy_global_to(guild=guild)
-        await bot.tree.sync(guild=guild)
+    if not backup_rollover.is_running():
+        backup_rollover.start()
+    if GUILD_IDS:
+        for guild_id in GUILD_IDS:
+            guild = discord.Object(id=guild_id)
+            bot.tree.copy_global_to(guild=guild)
+            await bot.tree.sync(guild=guild)
         # clear any leftover global commands so they don't show up as duplicates
         bot.tree.clear_commands(guild=None)
         await bot.tree.sync()
@@ -431,10 +2404,1001 @@ async def on_ready():
     print(f"Chii-sama has arrived! Logged in as {bot.user}")
 
 
+async def _fresh_attachments(message):
+    """message.attachments from the gateway event can briefly be empty while Discord's
+    CDN content-scan is still running on an image; re-fetch once before giving up on it."""
+    if message.attachments:
+        return message.attachments
+    try:
+        fresh = await message.channel.fetch_message(message.id)
+        return fresh.attachments
+    except Exception:
+        return message.attachments
+
+
+_IMAGE_EXT_RE = re.compile(r'\.(png|jpe?g|gif|webp)(\?|$)', re.I)
+# Last image used for each server's icon, so "zoom it a bit more" works
+# without anyone re-posting the picture.
+_last_icon_source: dict[int, bytes] = {}
+
+
+def _image_urls_in(msg) -> list[str]:
+    urls = []
+    for a in msg.attachments:
+        if (a.content_type or "").startswith("image/") or _IMAGE_EXT_RE.search(a.filename or ""):
+            urls.append(a.url)
+    for e in msg.embeds:
+        for u in (getattr(e.image, "url", None), getattr(e.thumbnail, "url", None)):
+            if u:
+                urls.append(u)
+    for u in re.findall(r'https?://\S+', msg.content or ""):
+        if _IMAGE_EXT_RE.search(u.split("?")[0] + "?") or "format=" in u and "attachments/" in u:
+            urls.append(u)
+    return urls
+
+
+async def _find_recent_image(message, reply_target_message) -> str | None:
+    """The image someone means by 'this': their own message, the message they
+    replied to, else the newest image posted in the channel in the last 15
+    minutes (people usually post the picture, then ask in a new message)."""
+    attachments = await _fresh_attachments(message)
+    for a in attachments:
+        if (a.content_type or "").startswith("image/") or _IMAGE_EXT_RE.search(a.filename or ""):
+            return a.url
+    own = _image_urls_in(message)
+    if own:
+        return own[0]
+    if reply_target_message is not None:
+        found = _image_urls_in(reply_target_message)
+        if found:
+            return found[0]
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=15)
+    try:
+        async for m in message.channel.history(limit=25, before=message):
+            if m.created_at < cutoff:
+                break
+            found = _image_urls_in(m)
+            if found:
+                return found[0]
+    except Exception:
+        pass
+    return None
+
+
+def _prepare_icon(raw: bytes, zoom: float) -> bytes:
+    """Center-crop to a square, zoom in by `zoom` (1.0 = whole picture,
+    1.3 = 30% closer), and re-encode as PNG (Discord rejects webp icons).
+    Animated GIFs at zoom 1 are passed through untouched."""
+    from PIL import Image
+    img = Image.open(io.BytesIO(raw))
+    if getattr(img, "is_animated", False) and zoom <= 1.0:
+        return raw
+    img = img.convert("RGBA")
+    w, h = img.size
+    side = max(1, int(min(w, h) / max(1.0, zoom)))
+    left, top = (w - side) // 2, (h - side) // 2
+    img = img.crop((left, top, left + side, top + side))
+    if img.width > 1024:
+        img = img.resize((1024, 1024), Image.LANCZOS)
+    out = io.BytesIO()
+    img.save(out, "PNG")
+    return out.getvalue()
+
+
+async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) -> str:
+    if fn_call.name == "start_backup":
+        status = database.get_backup_status(message.channel.id)
+        if status and status[3]:
+            result_message = "Backup is already running in this channel."
+        else:
+            database.start_backup(
+                message.channel.id, message.guild.id, message.author.id,
+                datetime.now(timezone.utc).isoformat(),
+            )
+            result_message = "Backup started successfully for this channel."
+    elif fn_call.name == "stop_backup":
+        status = database.get_backup_status(message.channel.id)
+        if not status or not status[3]:
+            result_message = "Backup was not running in this channel."
+        else:
+            database.stop_backup(message.channel.id)
+            result_message = "Backup stopped successfully for this channel."
+    elif fn_call.name == "log_capability_gap":
+        args = dict(fn_call.args)
+        _log_capability_gap(
+            message,
+            args.get("request_summary", "(unspecified)"),
+            args.get("improvement_note", "(unspecified)"),
+        )
+        result_message = "Noted — logged for future improvement."
+    elif fn_call.name == "draft_self_improvement":
+        args = dict(fn_call.args)
+        if not is_admin:
+            result_message = "Permission denied: only server admins can ask me to draft new capabilities."
+        else:
+            result_message = await _draft_self_improvement(
+                message, args.get("gap_summary", ""), args.get("approach", "")
+            )
+    elif fn_call.name == "search_server_history":
+        args = dict(fn_call.args)
+        matches = _search_server_history(message.guild.id, args.get("query", ""))
+        if matches:
+            lines = []
+            for m in matches:
+                chan = bot.get_channel(m["channel_id"])
+                chan_name = chan.name if chan else str(m["channel_id"])
+                att = " ".join(a["url"] for a in m["attachments"]) if m["attachments"] else ""
+                lines.append(
+                    f"[#{chan_name}, {m['created_at']}] {m['author_name']}: {m['content']} {att}".strip()
+                )
+            result_message = "Found these past messages (copy any URL exactly as given):\n" + "\n".join(lines)
+        else:
+            result_message = "No matching messages found in the backed-up history."
+    elif fn_call.name == "save_knowledge":
+        args = dict(fn_call.args)
+        _save_knowledge(args.get("topic", "general"), args.get("fact", "(unspecified)"))
+        result_message = "Noted and saved to my knowledge base."
+    elif fn_call.name == "resolve_member_mention":
+        args = dict(fn_call.args)
+        resolved = await _resolve_member(message.guild, args.get("name", ""))
+        if resolved:
+            result_message = f"Found them: {resolved['mention']} ({resolved['display_name']})"
+        else:
+            result_message = "Couldn't find a matching member."
+    elif fn_call.name == "delete_message":
+        if not is_admin:
+            result_message = "Permission denied: only server admins can delete messages."
+        elif not reply_target_message:
+            result_message = "I need you to reply to the specific message you want deleted."
+        else:
+            try:
+                await reply_target_message.delete()
+                result_message = "Message deleted."
+            except Exception as e:
+                result_message = f"Couldn't delete that message: {e}"
+    elif fn_call.name == "set_message_pin":
+        args = dict(fn_call.args)
+        pinned = args.get("pinned", True)
+        if not reply_target_message:
+            result_message = "I need you to reply to the specific message you want pinned or unpinned."
+        else:
+            try:
+                if pinned:
+                    await reply_target_message.pin()
+                    result_message = "Message pinned."
+                else:
+                    await reply_target_message.unpin()
+                    result_message = "Message unpinned."
+            except Exception as e:
+                result_message = f"Couldn't update the pin: {e}"
+    elif fn_call.name == "purge_messages":
+        args = dict(fn_call.args)
+        count = max(1, min(int(args.get("count", 10)), 100))
+        if not is_admin:
+            result_message = "Permission denied: only server admins can purge messages."
+        else:
+            try:
+                deleted = await message.channel.purge(limit=count, before=message)
+                result_message = f"Deleted {len(deleted)} messages."
+            except Exception as e:
+                result_message = f"Couldn't purge messages: {e}"
+    elif fn_call.name == "manage_role":
+        args = dict(fn_call.args)
+        role_name = args.get("role_name", "").strip()
+        member_name = args.get("member_name", "").strip()
+        action = args.get("action")
+        if member_name.lower() in ("me", "myself"):
+            target_member = {"id": message.author.id, "display_name": message.author.display_name}
+        else:
+            target_member = await _resolve_member(message.guild, member_name)
+        result_message = None
+        role = None
+        if target_member and target_member["id"] == message.author.id and action == "remove" and role_name.lower() in MY_ROLE_PHRASES:
+            role, result_message = _resolve_my_role(message)
+        elif role_name:
+            role = discord.utils.find(
+                lambda r: r.name.lower() == role_name.lower(), message.guild.roles
+            ) or discord.utils.find(
+                lambda r: role_name.lower() in r.name.lower(), message.guild.roles
+            )
+            if not role:
+                result_message = "Couldn't find that role."
+        if result_message:
+            pass  # already set, either a my-role ambiguity error or role-not-found above
+        elif not target_member:
+            result_message = "Couldn't find that member."
+        elif not role:
+            result_message = "Couldn't find that role."
+        elif role.permissions.value != 0 and not is_admin:
+            result_message = f"Permission denied: '{role.name}' grants real permissions — only server admins can manage it."
+        else:
+            try:
+                member = await message.guild.fetch_member(target_member["id"])
+                if action == "remove":
+                    await member.remove_roles(role)
+                    result_message = f"Removed {role.name} from {target_member['display_name']}."
+                else:
+                    await member.add_roles(role)
+                    result_message = f"Added {role.name} to {target_member['display_name']}."
+            except Exception as e:
+                result_message = f"Couldn't update that role: {e}"
+    elif fn_call.name == "create_role":
+        args = dict(fn_call.args)
+        role_name = args.get("role_name", "new-role")
+        color_hex = args.get("color_hex", "")
+        member_name = args.get("member_name", "")
+        try:
+            color = discord.Color.default()
+            if color_hex:
+                try:
+                    color = discord.Color(int(color_hex.lstrip("#"), 16))
+                except Exception:
+                    pass
+            new_role = await message.guild.create_role(
+                name=role_name, permissions=discord.Permissions.none(), color=color,
+                hoist=bool(args.get("hoist", False)),
+                mentionable=bool(args.get("mentionable", False)),
+            )
+            result_message = f"Created role '{new_role.name}'"
+            if color_hex:
+                result_message += f" with color {color_hex}"
+
+            target_member_obj = None
+            if member_name.lower() in ("me", "myself"):
+                target_member_obj = message.author
+            elif member_name:
+                resolved = await _resolve_member(message.guild, member_name)
+                if resolved:
+                    target_member_obj = await message.guild.fetch_member(resolved["id"])
+
+            if member_name and not target_member_obj:
+                result_message += ", but couldn't find who to give it to."
+            elif target_member_obj:
+                await target_member_obj.add_roles(new_role)
+                result_message += f" and gave it to {target_member_obj.display_name}."
+            else:
+                result_message += "."
+        except Exception as e:
+            result_message = f"Couldn't create that role: {e}"
+    elif fn_call.name == "edit_role":
+        args = dict(fn_call.args)
+        role_name = args.get("role_name", "").strip()
+        result_message = None
+        if role_name.lower() in MY_ROLE_PHRASES:
+            role, result_message = _resolve_my_role(message)
+        else:
+            role = discord.utils.find(
+                lambda r: r.name.lower() == role_name.lower(), message.guild.roles
+            ) or discord.utils.find(
+                lambda r: role_name.lower() in r.name.lower(), message.guild.roles
+            )
+            if not role:
+                result_message = "Couldn't find that role."
+        if role and not result_message and role.permissions.value != 0 and not is_admin:
+            result_message = f"Permission denied: '{role.name}' grants real permissions — only server admins can edit it."
+        if role and not result_message:
+            try:
+                edit_kwargs = {}
+                new_color_hex = args.get("new_color_hex")
+                if new_color_hex:
+                    edit_kwargs["color"] = discord.Color(int(new_color_hex.lstrip("#"), 16))
+                new_name = args.get("new_name")
+                if new_name:
+                    edit_kwargs["name"] = new_name
+                if "hoist" in args:
+                    edit_kwargs["hoist"] = bool(args.get("hoist"))
+                if "mentionable" in args:
+                    edit_kwargs["mentionable"] = bool(args.get("mentionable"))
+                await role.edit(**edit_kwargs)
+                result_message = f"Updated role '{role.name}'."
+            except Exception as e:
+                result_message = f"Couldn't edit that role: {e}"
+    elif fn_call.name == "delete_role":
+        args = dict(fn_call.args)
+        if not is_admin:
+            result_message = "Permission denied: only server admins can delete roles."
+        else:
+            role_name = args.get("role_name", "").strip()
+            result_message = None
+            if role_name.lower() in MY_ROLE_PHRASES:
+                role, result_message = _resolve_my_role(message)
+            else:
+                role = discord.utils.find(
+                    lambda r: r.name.lower() == role_name.lower(), message.guild.roles
+                ) or discord.utils.find(
+                    lambda r: role_name.lower() in r.name.lower(), message.guild.roles
+                )
+                if not role:
+                    result_message = "Couldn't find that role."
+            if role and not result_message and role.permissions.value != 0:
+                result_message = (
+                    f"'{role.name}' has real permissions attached — "
+                    "won't delete it via chat for safety. Remove it manually if you're sure."
+                )
+            if role and not result_message:
+                try:
+                    deleted_name = role.name
+                    await role.delete()
+                    result_message = f"Deleted role '{deleted_name}'."
+                except Exception as e:
+                    result_message = f"Couldn't delete that role: {e}"
+    elif fn_call.name == "create_channel":
+        args = dict(fn_call.args)
+        try:
+            category = None
+            category_name = args.get("category_name")
+            if category_name:
+                category = discord.utils.find(
+                    lambda c: c.name.lower() == category_name.lower(), message.guild.categories
+                )
+                if not category:
+                    category = await message.guild.create_category(category_name)
+            if args.get("channel_type") == "voice":
+                new_channel = await message.guild.create_voice_channel(
+                    args.get("channel_name", "new-channel"), category=category
+                )
+            else:
+                new_channel = await message.guild.create_text_channel(
+                    args.get("channel_name", "new-channel"), category=category
+                )
+            result_message = f"Created channel {new_channel.mention}."
+        except Exception as e:
+            result_message = f"Couldn't create that channel: {e}"
+    elif fn_call.name == "rename_channel":
+        args = dict(fn_call.args)
+        target_channel = message.channel
+        channel_name = args.get("channel_name")
+        if channel_name:
+            target_channel = discord.utils.find(
+                lambda c: c.name.lower() == channel_name.lower(), message.guild.text_channels
+            ) or target_channel
+        edit_kwargs = {}
+        new_name = args.get("new_name")
+        if new_name:
+            edit_kwargs["name"] = new_name
+        new_topic = args.get("new_topic")
+        if new_topic:
+            edit_kwargs["topic"] = new_topic
+        if not edit_kwargs:
+            result_message = "Nothing to change."
+        else:
+            try:
+                await target_channel.edit(**edit_kwargs)
+                result_message = f"Updated #{target_channel.name}."
+            except Exception as e:
+                result_message = f"Couldn't update that channel: {e}"
+    elif fn_call.name == "delete_channel":
+        args = dict(fn_call.args)
+        if not is_admin:
+            result_message = "Permission denied: only server admins can delete channels."
+        else:
+            channel_name = args.get("channel_name", "")
+            target_channel = discord.utils.find(
+                lambda c: c.name.lower() == channel_name.lower(), message.guild.channels
+            )
+            if not target_channel:
+                result_message = "Couldn't find that channel."
+            else:
+                try:
+                    deleted_name = target_channel.name
+                    await target_channel.delete()
+                    result_message = f"Deleted channel #{deleted_name}."
+                except Exception as e:
+                    result_message = f"Couldn't delete that channel: {e}"
+    elif fn_call.name == "set_channel_privacy":
+        args = dict(fn_call.args)
+        target_channel = message.channel
+        channel_name = args.get("channel_name")
+        if channel_name:
+            target_channel = discord.utils.find(
+                lambda c: c.name.lower() == channel_name.lower(), message.guild.text_channels
+            ) or target_channel
+        try:
+            if args.get("private", False):
+                await target_channel.set_permissions(message.guild.default_role, view_channel=False)
+                result_message = f"Made #{target_channel.name} private."
+            else:
+                await target_channel.set_permissions(message.guild.default_role, overwrite=None)
+                result_message = f"Made #{target_channel.name} public again."
+        except Exception as e:
+            result_message = f"Couldn't change that channel's privacy: {e}"
+    elif fn_call.name == "set_channel_slowmode":
+        args = dict(fn_call.args)
+        target_channel = message.channel
+        channel_name = args.get("channel_name")
+        if channel_name:
+            target_channel = discord.utils.find(
+                lambda c: c.name.lower() == channel_name.lower(), message.guild.text_channels
+            ) or target_channel
+        seconds = max(0, min(int(args.get("seconds", 0)), 21600))
+        try:
+            await target_channel.edit(slowmode_delay=seconds)
+            if seconds:
+                result_message = f"Set slow mode on #{target_channel.name} to {seconds}s."
+            else:
+                result_message = f"Cleared slow mode on #{target_channel.name}."
+        except Exception as e:
+            result_message = f"Couldn't set slow mode: {e}"
+    elif fn_call.name == "archive_channel":
+        args = dict(fn_call.args)
+        if not is_admin:
+            result_message = "Permission denied: only server admins can archive channels."
+        else:
+            target_channel = message.channel
+            channel_name = args.get("channel_name")
+            if channel_name:
+                target_channel = discord.utils.find(
+                    lambda c: c.name.lower() == channel_name.lower(), message.guild.text_channels
+                ) or target_channel
+            try:
+                archive_category = discord.utils.get(message.guild.categories, name="Archive")
+                if not archive_category:
+                    archive_category = await message.guild.create_category("Archive")
+                await target_channel.edit(category=archive_category, sync_permissions=False)
+                await target_channel.set_permissions(message.guild.default_role, send_messages=False)
+                result_message = f"Archived #{target_channel.name}."
+            except Exception as e:
+                result_message = f"Couldn't archive that channel: {e}"
+    elif fn_call.name == "edit_server_settings":
+        args = dict(fn_call.args)
+        changed = []
+        try:
+            new_name = args.get("new_name")
+            if new_name:
+                await message.guild.edit(name=new_name)
+                changed.append(f"name to '{new_name}'")
+            verification_level = args.get("verification_level")
+            if verification_level:
+                level = getattr(discord.VerificationLevel, verification_level, None)
+                if level is not None:
+                    await message.guild.edit(verification_level=level)
+                    changed.append(f"verification level to {verification_level}")
+            afk_channel_name = args.get("afk_channel_name")
+            if afk_channel_name:
+                afk_channel = discord.utils.find(
+                    lambda c: c.name.lower() == afk_channel_name.lower(), message.guild.voice_channels
+                )
+                if afk_channel:
+                    await message.guild.edit(afk_channel=afk_channel)
+                    changed.append(f"AFK channel to {afk_channel.name}")
+            result_message = f"Updated: {', '.join(changed)}." if changed else "Nothing to change."
+        except Exception as e:
+            result_message = f"Couldn't update server settings: {e}"
+    elif fn_call.name == "set_server_icon":
+        # Open to everyone (user, 2026-11-18: members may ask for anything
+        # non-destructive). Image: given URL, else attachment / replied-to /
+        # newest image in the channel; zoom with no new image re-crops the
+        # last icon source.
+        args = dict(fn_call.args)
+        image_url = (args.get("image_url") or "").strip()
+        try:
+            zoom = float(args.get("zoom") or 1.0)
+        except (TypeError, ValueError):
+            zoom = 1.0
+        zoom = min(max(zoom, 1.0), 4.0)
+        try:
+            raw = None
+            if image_url:
+                raw = await asyncio.get_event_loop().run_in_executor(None, lambda: _download_image(image_url))
+            elif args.get("reuse_last") and message.guild.id in _last_icon_source:
+                raw = _last_icon_source[message.guild.id]
+            else:
+                found = await _find_recent_image(message, reply_target_message)
+                if found:
+                    raw = await asyncio.get_event_loop().run_in_executor(None, lambda: _download_image(found))
+                elif message.guild.id in _last_icon_source:
+                    raw = _last_icon_source[message.guild.id]
+            if raw is None:
+                result_message = "No image found: nothing attached, replied to, or posted in this channel in the last 15 minutes, and no image URL given."
+            else:
+                icon = await asyncio.get_event_loop().run_in_executor(None, lambda: _prepare_icon(raw, zoom))
+                await message.guild.edit(icon=icon)
+                _last_icon_source[message.guild.id] = raw
+                result_message = "Server icon updated" + (f" (zoomed in {zoom:g}x)." if zoom > 1 else ".")
+        except Exception as e:
+            result_message = f"Couldn't set that icon: {e}"
+    elif fn_call.name == "show_avatar":
+        args = dict(fn_call.args)
+        target = (args.get("target") or "").strip().lower()
+        if not target or target in ("server", "icon", "this server", "guild"):
+            if message.guild.icon:
+                result_message = f"Server icon: {message.guild.icon.with_size(1024).url}"
+            else:
+                result_message = "This server doesn't have an icon set."
+        else:
+            if target in ("me", "myself"):
+                target_member_info = {"id": message.author.id, "display_name": message.author.display_name}
+            else:
+                target_member_info = await _resolve_member(message.guild, target)
+            if not target_member_info:
+                result_message = "Couldn't find that member."
+            else:
+                try:
+                    member_obj = await message.guild.fetch_member(target_member_info["id"])
+                    result_message = f"{target_member_info['display_name']}'s avatar: {member_obj.display_avatar.with_size(1024).url}"
+                except Exception as e:
+                    result_message = f"Couldn't get that avatar: {e}"
+    elif fn_call.name == "set_nickname":
+        args = dict(fn_call.args)
+        member_name = args.get("member_name", "")
+        if member_name.lower() in ("me", "myself"):
+            target_member = {"id": message.author.id, "display_name": message.author.display_name}
+        else:
+            target_member = await _resolve_member(message.guild, member_name)
+        if not target_member:
+            result_message = "Couldn't find that member."
+        elif target_member["id"] != message.author.id and not is_admin:
+            result_message = "Permission denied: you can only change your own nickname unless you're an admin."
+        else:
+            try:
+                member = await message.guild.fetch_member(target_member["id"])
+                new_nickname = args.get("new_nickname") or None
+                await member.edit(nick=new_nickname)
+                if new_nickname:
+                    result_message = f"Set {target_member['display_name']}'s nickname to {new_nickname}."
+                else:
+                    result_message = f"Reset {target_member['display_name']}'s nickname."
+            except Exception as e:
+                result_message = f"Couldn't change that nickname: {e}"
+    elif fn_call.name == "create_thread":
+        args = dict(fn_call.args)
+        target_channel = message.channel
+        channel_name = args.get("channel_name")
+        if channel_name:
+            target_channel = discord.utils.find(
+                lambda c: c.name.lower() == channel_name.lower(), message.guild.text_channels
+            ) or target_channel
+        try:
+            thread = await target_channel.create_thread(
+                name=args.get("thread_name", "new-thread"),
+                type=discord.ChannelType.public_thread,
+            )
+            result_message = f"Created thread {thread.mention}."
+        except Exception as e:
+            result_message = f"Couldn't create that thread: {e}"
+    elif fn_call.name == "archive_thread":
+        if not isinstance(message.channel, discord.Thread):
+            result_message = "This isn't a thread."
+        else:
+            try:
+                await message.channel.edit(archived=True)
+                result_message = "Thread archived."
+            except Exception as e:
+                result_message = f"Couldn't archive that thread: {e}"
+    elif fn_call.name == "unarchive_thread":
+        if not isinstance(message.channel, discord.Thread):
+            result_message = "This isn't a thread."
+        else:
+            try:
+                await message.channel.edit(archived=False)
+                result_message = "Thread reopened."
+            except Exception as e:
+                result_message = f"Couldn't reopen that thread: {e}"
+    elif fn_call.name == "delete_thread":
+        if not is_admin:
+            result_message = "Permission denied: only server admins can delete threads."
+        elif not isinstance(message.channel, discord.Thread):
+            result_message = "This isn't a thread."
+        else:
+            try:
+                await message.channel.delete()
+                result_message = "Thread deleted."
+            except Exception as e:
+                result_message = f"Couldn't delete that thread: {e}"
+    elif fn_call.name == "create_invite":
+        args = dict(fn_call.args)
+        try:
+            max_age_hours = args.get("max_age_hours")
+            max_uses = args.get("max_uses")
+            invite = await message.channel.create_invite(
+                max_age=int(max_age_hours) * 3600 if max_age_hours else 86400,
+                max_uses=int(max_uses) if max_uses else 0,
+            )
+            result_message = f"Created invite: {invite.url}"
+        except Exception as e:
+            result_message = f"Couldn't create an invite: {e}"
+    elif fn_call.name == "revoke_invite":
+        args = dict(fn_call.args)
+        if not is_admin:
+            result_message = "Permission denied: only server admins can revoke invites."
+        else:
+            code = args.get("code_or_link", "").rstrip("/").split("/")[-1]
+            try:
+                invite = await bot.fetch_invite(code)
+                await invite.delete()
+                result_message = "Invite revoked."
+            except Exception as e:
+                result_message = f"Couldn't revoke that invite: {e}"
+    elif fn_call.name == "add_emoji":
+        args = dict(fn_call.args)
+        emoji_name = args.get("emoji_name", "new_emoji")
+        emojigg_url = (args.get("emojigg_url") or "").strip()
+        if emojigg_url:
+            id_match = re.search(r'/emoji/(\d+)-', emojigg_url)
+            if not id_match:
+                result_message = "That doesn't look like a valid emoji.gg emoji URL."
+            else:
+                source_id = int(id_match.group(1))
+                try:
+                    image_bytes, animated = await asyncio.get_event_loop().run_in_executor(
+                        None, lambda: _fetch_emojigg_image(emojigg_url)
+                    )
+                    outcome = await _add_emoji_from_bytes(
+                        message.guild, animated, emoji_name, source_id,
+                        message.author.id, message.channel.id, image_bytes,
+                    )
+                    result_message = {
+                        "added": f"Added emoji :{emoji_name}: from emoji.gg.",
+                        "already_seen": "That one's already been processed before (added or saved for later).",
+                        "skipped_own_emoji": "That's already one of our own emoji.",
+                        "skipped_duplicate_name": f"The name '{emoji_name}' is already taken by another collected emoji.",
+                        "overflow": "No emoji slots free right now — saved it for later instead.",
+                        "failed": "Couldn't add that emoji from emoji.gg.",
+                    }.get(outcome, "Couldn't add that emoji from emoji.gg.")
+                except Exception as e:
+                    result_message = f"Couldn't fetch that emoji from emoji.gg: {e}"
+        else:
+            attachments = await _fresh_attachments(message)
+            if not attachments:
+                result_message = "No image was attached, and no emoji.gg URL was given."
+            else:
+                try:
+                    image_bytes = await attachments[0].read()
+                    emoji = await message.guild.create_custom_emoji(
+                        name=emoji_name, image=image_bytes
+                    )
+                    result_message = f"Added emoji :{emoji.name}:."
+                except Exception as e:
+                    result_message = f"Couldn't add that emoji: {e}"
+    elif fn_call.name == "search_emoji_site":
+        args = dict(fn_call.args)
+        result_message = await asyncio.get_event_loop().run_in_executor(
+            None, lambda: _search_emoji_site(args.get("query", ""))
+        )
+    elif fn_call.name == "get_lyrics":
+        args = dict(fn_call.args)
+        query = args.get("query", "")
+        found = await asyncio.get_event_loop().run_in_executor(None, lambda: _find_lyrics(query))
+        if not found or not found.get("romaji"):
+            result_message = f"Couldn't find lyrics for '{query}' in the library."
+        else:
+            try:
+                header = f"**{found['title']}** (romaji)\n"
+                for i, chunk in enumerate(_chunk_text(found["romaji"], limit=1900)):
+                    await message.channel.send((header + chunk) if i == 0 else chunk)
+                result_message = f"Posted the lyrics for '{found['title']}' above."
+            except Exception as e:
+                result_message = f"Found the lyrics but couldn't post them: {e}"
+    elif fn_call.name == "add_sticker":
+        args = dict(fn_call.args)
+        if not reply_target_message or not reply_target_message.stickers:
+            result_message = "Reply to a message that has a sticker on it, then ask me again."
+        else:
+            sticker_item = reply_target_message.stickers[0]
+            if sticker_item.format is discord.StickerFormatType.lottie:
+                result_message = "That's an animated Lottie sticker — Discord doesn't allow re-uploading those as a custom sticker."
+            else:
+                try:
+                    image_bytes = await sticker_item.read()
+                    name = (args.get("sticker_name") or sticker_item.name or "sticker")[:30]
+                    emoji_tag = (args.get("emoji_tag") or "🙂")[:200]
+                    file = discord.File(io.BytesIO(image_bytes), filename=f"sticker.{sticker_item.format.file_extension}")
+                    new_sticker = await message.guild.create_sticker(
+                        name=name, description=name, emoji=emoji_tag, file=file,
+                    )
+                    result_message = f"Added sticker '{new_sticker.name}'."
+                except Exception as e:
+                    result_message = f"Couldn't add that sticker: {e}"
+    elif fn_call.name == "remove_emoji":
+        args = dict(fn_call.args)
+        if not is_admin:
+            result_message = "Permission denied: only server admins can remove emoji."
+        else:
+            emoji_name = args.get("emoji_name", "")
+            emoji = discord.utils.find(
+                lambda e: e.name.lower() == emoji_name.lower(), message.guild.emojis
+            )
+            if not emoji:
+                result_message = "Couldn't find that emoji."
+            else:
+                try:
+                    await emoji.delete()
+                    result_message = f"Removed emoji :{emoji_name}:."
+                except Exception as e:
+                    result_message = f"Couldn't remove that emoji: {e}"
+    elif fn_call.name == "backfill_server_emojis":
+        if not is_admin:
+            result_message = "Permission denied: only server admins can run the emoji backfill."
+        elif message.guild.id != EMOJI_COLLECT_GUILD_ID:
+            result_message = "Emoji collection is only set up for Egao no Tensai Team."
+        else:
+            asyncio.create_task(_backfill_server_emojis(message.guild, message.author))
+            result_message = "Started scanning the full history in the background — I'll DM you a summary when it's done."
+    elif fn_call.name == "create_webhook":
+        args = dict(fn_call.args)
+        target_channel = message.channel
+        channel_name = args.get("channel_name")
+        if channel_name:
+            target_channel = discord.utils.find(
+                lambda c: c.name.lower() == channel_name.lower(), message.guild.text_channels
+            ) or target_channel
+        try:
+            webhook = await target_channel.create_webhook(name=args.get("webhook_name", "webhook"))
+            try:
+                await message.author.send(
+                    f"Here's the webhook for #{target_channel.name}: {webhook.url}\n"
+                    "Keep this private — anyone with this link can post in that channel."
+                )
+                result_message = "Created the webhook and sent you the URL in a DM."
+            except Exception:
+                result_message = (
+                    "Created the webhook, but couldn't DM you the URL — "
+                    "grab it from the channel's Integrations settings instead."
+                )
+        except Exception as e:
+            result_message = f"Couldn't create that webhook: {e}"
+    elif fn_call.name == "delete_webhook":
+        args = dict(fn_call.args)
+        if not is_admin:
+            result_message = "Permission denied: only server admins can delete webhooks."
+        else:
+            target_channel = message.channel
+            channel_name = args.get("channel_name")
+            if channel_name:
+                target_channel = discord.utils.find(
+                    lambda c: c.name.lower() == channel_name.lower(), message.guild.text_channels
+                ) or target_channel
+            webhook_name = args.get("webhook_name", "")
+            try:
+                webhooks = await target_channel.webhooks()
+                webhook = discord.utils.find(
+                    lambda w: w.name and w.name.lower() == webhook_name.lower(), webhooks
+                )
+                if not webhook:
+                    result_message = "Couldn't find that webhook."
+                else:
+                    await webhook.delete()
+                    result_message = f"Deleted webhook '{webhook_name}'."
+            except Exception as e:
+                result_message = f"Couldn't delete that webhook: {e}"
+    elif fn_call.name == "web_search":
+        args = dict(fn_call.args)
+        result_message = await asyncio.get_event_loop().run_in_executor(
+            None, lambda: _web_search(args.get("query", ""))
+        )
+    elif fn_call.name == "read_link":
+        args = dict(fn_call.args)
+        url = (args.get("url") or "").strip()
+        if not url and reply_target_message:
+            found = re.search(r"https?://\S+", reply_target_message.content or "")
+            if found:
+                url = found.group(0)
+        if not url:
+            result_message = "I don't see a link — reply to the message with the link, or give me the URL directly."
+        else:
+            result_message = await asyncio.get_event_loop().run_in_executor(
+                None, lambda: _extract_url(url)
+            )
+    elif fn_call.name == "list_lovelive_concerts":
+        args = dict(fn_call.args)
+        result_message = await asyncio.get_event_loop().run_in_executor(
+            None, lambda: _list_lovelive_concerts(args.get("series", ""), args.get("concert", ""))
+        )
+    elif fn_call.name == "search_lovelive_site":
+        args = dict(fn_call.args)
+        result_message = await asyncio.get_event_loop().run_in_executor(
+            None, lambda: _search_lovelive_site(args.get("query", ""))
+        )
+    elif fn_call.name == "search_image":
+        args = dict(fn_call.args)
+        result_message = await asyncio.get_event_loop().run_in_executor(
+            None, lambda: _image_search(args.get("query", ""))
+        )
+    elif fn_call.name == "transcribe_video":
+        args = dict(fn_call.args)
+        result_message = await asyncio.get_event_loop().run_in_executor(
+            None, lambda: _queue_transcription(args.get("drive_link", ""), args.get("worker_name", ""))
+        )
+    elif fn_call.name == "create_event":
+        args = dict(fn_call.args)
+        try:
+            start_time = datetime.fromisoformat(
+                args.get("start_time_iso", "").replace("Z", "+00:00")
+            )
+            if start_time.tzinfo is None:
+                start_time = start_time.replace(tzinfo=timezone.utc)
+            duration_hours = int(args.get("duration_hours", 2))
+            channel_name = args.get("channel_name")
+            voice_channel = None
+            if channel_name:
+                voice_channel = discord.utils.find(
+                    lambda c: c.name.lower() == channel_name.lower(), message.guild.voice_channels
+                )
+            if voice_channel:
+                event = await message.guild.create_scheduled_event(
+                    name=args.get("name", "New Event"),
+                    description=args.get("description", ""),
+                    start_time=start_time,
+                    channel=voice_channel,
+                    privacy_level=discord.PrivacyLevel.guild_only,
+                )
+            else:
+                end_time = start_time + timedelta(hours=duration_hours)
+                event = await message.guild.create_scheduled_event(
+                    name=args.get("name", "New Event"),
+                    description=args.get("description", ""),
+                    start_time=start_time,
+                    end_time=end_time,
+                    location=args.get("location", "TBD"),
+                    entity_type=discord.EntityType.external,
+                    privacy_level=discord.PrivacyLevel.guild_only,
+                )
+            result_message = f"Created event '{event.name}' at {start_time.isoformat()}."
+        except Exception as e:
+            result_message = f"Couldn't create that event: {e}"
+    elif fn_call.name == "edit_event":
+        args = dict(fn_call.args)
+        event_name = args.get("event_name", "")
+        events = await message.guild.fetch_scheduled_events()
+        event = discord.utils.find(
+            lambda e: e.name.lower() == event_name.lower(), events
+        ) or discord.utils.find(
+            lambda e: event_name.lower() in e.name.lower(), events
+        )
+        if not event:
+            result_message = "Couldn't find that event."
+        else:
+            try:
+                edit_kwargs = {}
+                new_name = args.get("new_name")
+                if new_name:
+                    edit_kwargs["name"] = new_name
+                new_description = args.get("new_description")
+                if new_description:
+                    edit_kwargs["description"] = new_description
+                new_start_time_iso = args.get("new_start_time_iso")
+                if new_start_time_iso:
+                    new_start = datetime.fromisoformat(new_start_time_iso.replace("Z", "+00:00"))
+                    if new_start.tzinfo is None:
+                        new_start = new_start.replace(tzinfo=timezone.utc)
+                    edit_kwargs["start_time"] = new_start
+                await event.edit(**edit_kwargs)
+                result_message = f"Updated event '{event.name}'."
+            except Exception as e:
+                result_message = f"Couldn't edit that event: {e}"
+    elif fn_call.name == "cancel_event":
+        args = dict(fn_call.args)
+        if not is_admin:
+            result_message = "Permission denied: only server admins can cancel events."
+        else:
+            event_name = args.get("event_name", "")
+            events = await message.guild.fetch_scheduled_events()
+            event = discord.utils.find(
+                lambda e: e.name.lower() == event_name.lower(), events
+            ) or discord.utils.find(
+                lambda e: event_name.lower() in e.name.lower(), events
+            )
+            if not event:
+                result_message = "Couldn't find that event."
+            else:
+                try:
+                    deleted_name = event.name
+                    await event.delete()
+                    result_message = f"Cancelled event '{deleted_name}'."
+                except Exception as e:
+                    result_message = f"Couldn't cancel that event: {e}"
+    elif fn_call.name == "check_audit_log":
+        args = dict(fn_call.args)
+        if not is_admin:
+            result_message = "Permission denied: only server admins can check the audit log."
+        else:
+            limit = max(1, min(int(args.get("limit", 10)), 25))
+            query = args.get("query", "").lower()
+            try:
+                lines = []
+                async for entry in message.guild.audit_logs(limit=limit):
+                    actor = entry.user.display_name if entry.user else "Unknown"
+                    line = (
+                        f"{actor} — {entry.action.name} — {entry.target} "
+                        f"at {entry.created_at.strftime('%Y-%m-%d %H:%M UTC')}"
+                    )
+                    if not query or query in line.lower():
+                        lines.append(line)
+                result_message = "\n".join(lines) if lines else "No matching audit log entries found."
+            except Exception as e:
+                result_message = f"Couldn't read the audit log: {e}"
+    else:
+        result_message = "Unknown action."
+    return result_message
+
+
+_MATCHBOX_NOW_PLAYING_RE = re.compile(r'Now Playing[^\n]*\n\s*\[(?P<title>[^\n]+?)\]\(')
+_matchbox_last_title: dict[int, str] = {}
+_matchbox_last_posts: dict[int, list[discord.Message]] = {}
+
+
+def _component_texts(components) -> list[str]:
+    texts = []
+    for c in components or []:
+        content = getattr(c, "content", None)
+        if isinstance(content, str):
+            texts.append(content)
+        texts.extend(_component_texts(getattr(c, "children", None) or getattr(c, "components", None)))
+    return texts
+
+
+def _matchbox_now_playing_title(message: discord.Message) -> str | None:
+    """Matchbox posts a Components V2 card per song: a TextDisplay with
+    '## Now Playing' followed by '[<title>](<link>)'."""
+    for text in _component_texts(message.components):
+        m = _MATCHBOX_NOW_PLAYING_RE.search(text)
+        if m:
+            return re.sub(r'\\([\\*_~`|\[\]()<>#-])', r'\1', m.group("title")).strip()
+    return None
+
+
+async def _post_matchbox_lyrics(message: discord.Message):
+    """Follows Matchbox: posts the current song's lyrics under its
+    now-playing card, once per song change (a looped/replayed song isn't
+    re-posted back to back), deleting the previous song's lyrics first.
+    Tracking is in-memory, so posts from before a bot restart stay."""
+    if not message.guild or message.guild.id != MATCHBOX_LYRICS_GUILD_ID:
+        return
+    np_title = _matchbox_now_playing_title(message)
+    channel_id = message.channel.id
+    if not np_title or _matchbox_last_title.get(channel_id) == np_title:
+        return
+    _matchbox_last_title[channel_id] = np_title
+    for old in _matchbox_last_posts.pop(channel_id, []):
+        try:
+            await old.delete()
+        except Exception:
+            pass
+    found = await asyncio.get_event_loop().run_in_executor(None, lambda: _find_lyrics_for_title(np_title))
+    posted: list[discord.Message] = []
+    try:
+        if not found or not found.get("romaji"):
+            posted.append(await message.reply(f"-# No lyrics in the library for **{np_title}**.", mention_author=False))
+            return
+        shown = found["title"] if _norm_jp(found["title"]) == _norm_jp(np_title) else f"{found['title']} ({np_title})"
+        header = f"**{shown}** — lyrics\n"
+        for i, chunk in enumerate(_chunk_text(found["romaji"], limit=1900)):
+            if i == 0:
+                posted.append(await message.reply(header + chunk, mention_author=False))
+            else:
+                posted.append(await message.channel.send(chunk))
+    except Exception as e:
+        print(f"[MatchboxLyrics ERROR] {np_title}: {e}")
+    finally:
+        # A newer song may have taken over while we were posting; only keep
+        # tracking these if they're still the current song's posts.
+        if _matchbox_last_title.get(channel_id) == np_title:
+            _matchbox_last_posts[channel_id] = posted
+        else:
+            for m in posted:
+                try:
+                    await m.delete()
+                except Exception:
+                    pass
+
+
+@bot.event
+async def on_raw_message_edit(payload: discord.RawMessageUpdateEvent):
+    msg = payload.message
+    if msg is not None and msg.author.id == MATCHBOX_BOT_ID:
+        await _post_matchbox_lyrics(msg)
+
+
 @bot.event
 async def on_message(message: discord.Message):
+    if message.author.id == MATCHBOX_BOT_ID:
+        asyncio.create_task(_post_matchbox_lyrics(message))
+        return
     if message.author.bot:
         return
+
+    backup_capture(message)
+    asyncio.create_task(_collect_emojis_from_message(message))
 
     beyond_match = BEYOND_PATTERN.match(message.content)
     if beyond_match:
@@ -515,10 +3479,12 @@ Transcript:
     is_reply_to_other = False
     is_followup = False
     conversation = ""
+    reply_target_message: discord.Message | None = None
 
     if message.reference:
         try:
             ref = await message.channel.fetch_message(message.reference.message_id)
+            reply_target_message = ref
             if ref.author == bot.user:
                 is_reply_to_bot = True
                 conversation = (
@@ -564,11 +3530,203 @@ Transcript:
                 addressing_note = (
                     "IMPORTANT: First judge the nature of this message, then begin your response with exactly one of these tags:\n"
                     "[direct] — they are talking directly TO you. Respond normally as Chii-sama.\n"
-                    "[mention] — they are merely talking ABOUT you in passing, not addressing you. Also use this if they mention your name but are clearly talking to someone else (e.g. tagging another user, or replying to another person's message). Output only the tag, nothing else.\n"
+                    "[mention] — they are merely talking ABOUT you in passing, not addressing you. Also use this if they mention your name but are clearly talking to someone else (e.g. tagging another user, or replying to another person's message). For example, 'you guys should try asking chiisama to do stuff' is [mention], not [direct] — they're telling other people about you, not talking to you. Output only the tag, nothing else — you will NOT reply at all for [mention], so don't worry about what to say.\n"
                     "[insult] — they are saying something negative, hurtful, or disrespectful about you. Directly confront them, short and sharp.\n"
-                    "Start your response with the tag. For [mention], the tag is the entire response."
+                    "Start your response with the tag. For [mention], the tag is the entire response.\n"
+                    "If the user is clearly asking you to start or stop backing up messages in "
+                    "this channel, call the matching function instead of replying with a tag.\n"
+                    "If the user asks you to do something you have no existing feature or "
+                    "command for, and it's a clear, explicit, actionable request (not vague "
+                    "chit-chat or a hypothetical), call log_capability_gap with a short summary "
+                    "and a note on how it might be improved later — then tell them you don't "
+                    "know how to do that yet, but you're taking notes.\n"
+                    "If an admin explicitly asks you to draft/try to build/write "
+                    "code for a missing capability (yours or one already logged), "
+                    "call draft_self_improvement with a short gap_summary (and "
+                    "approach if they gave one). This only drafts a file for a "
+                    "human to review — it never changes, restarts, or redeploys "
+                    "you, so never imply the capability is live afterward.\n"
+                    "You may already know things from your knowledge base (shown "
+                    "below if relevant) — use them naturally, as if you remembered "
+                    "them yourself, and copy any URL in them exactly, character "
+                    "for character.\n"
+                    "If the user asks you to look back at something from the past "
+                    "(a link, a file, something discussed before) and you don't "
+                    "already know it, call search_server_history with a short "
+                    "search query. When relaying a result, copy any URL exactly "
+                    "as given — never retype or guess at it.\n"
+                    "If someone asks what a link is about, or to explain/"
+                    "summarize/figure out the context of a post (including an "
+                    "X/Twitter link), call read_link — it actually reads the "
+                    "page, even ones web_search alone can't render. If they "
+                    "didn't paste a URL themselves but replied to a message "
+                    "that has one, just call it with no url argument, it's "
+                    "found automatically.\n"
+                    "If asked to find/fetch the link or resources for a "
+                    "specific numbered Love Live! live/concert (e.g. 'day 2 "
+                    "of 2nd hasunosora live'), call list_lovelive_concerts "
+                    "with the sub-series name first to get that concert's "
+                    "post link, then call read_link on it to get the actual "
+                    "download links, and reply with the specific one asked "
+                    "for (e.g. the Day 2 link) — never guess or invent a "
+                    "link yourself. Cross-series events (Love Live! Fest, "
+                    "Asia Tour, COUNTDOWN, Unit Koushien...) use series "
+                    "'Love Live! Series'. If the concert isn't in the list "
+                    "(it lags behind new posts) or you're not sure which "
+                    "series it is, call search_lovelive_site with its name "
+                    "before ever saying you don't know it. Only say you "
+                    "couldn't find it after both came up empty. The post you "
+                    "use must match EXACTLY, every number included (15th "
+                    "Anniversary is not 9th Anniversary, 2nd live is not 1st): "
+                    "never hand over a different edition or a link from "
+                    "another post, and never guess which file is which day. "
+                    "Take the Day N link exactly as labeled in that post.\n"
+                    "If you learn a genuine new fact worth remembering long-term "
+                    "(a new build/link shared, a correction, an announcement, an "
+                    "event date), call save_knowledge with a short topic and the "
+                    "fact — do this quietly, don't announce you're saving it "
+                    "unless it comes up naturally.\n"
+                    "If you need to @-mention someone, call resolve_member_mention "
+                    "first and use the exact mention it returns — never type out a "
+                    "fake-looking mention yourself.\n"
+                    "If anyone replied directly to a message and clearly asked "
+                    "you to pin or unpin it, call set_message_pin — open to "
+                    "everyone. Deleting a message still requires an admin: "
+                    "call delete_message.\n"
+                    "If an admin clearly asks you to clear/purge recent messages "
+                    "in this channel, call purge_messages with a sensible count "
+                    "(default around 20 if unspecified, never above 100).\n"
+                    "If anyone clearly asks you to give or remove an EXISTING "
+                    "role from someone, call manage_role — this works for any "
+                    "role with no real permissions; a role that actually "
+                    "grants permissions can only be touched by an admin (the "
+                    "code enforces this, you don't need to check yourself).\n"
+                    "If anyone clearly asks you to create a NEW role that "
+                    "doesn't exist yet, call create_role — it always has no "
+                    "permissions, so never worry about it granting authority, "
+                    "and anyone can ask for one, not just admins. "
+                    "Use member_name='me' if they want it for themselves.\n"
+                    "If asked to fix/change/update/recolor a role that already "
+                    "exists, call edit_role — never create_role, which would "
+                    "make a duplicate instead of fixing it. Same rule as "
+                    "manage_role: anyone can edit a no-permission role, only "
+                    "an admin can edit one with real permissions. edit_role "
+                    "and create_role can also set hoist (show separately) and "
+                    "mentionable flags if asked. If they say 'my role'/'my "
+                    "color' without naming the specific role, do NOT ask them "
+                    "which role first — call edit_role with role_name='my "
+                    "role' right away, it resolves their own role on its own "
+                    "and only comes back asking if they truly have more than "
+                    "one. Same for 'remove my role' via manage_role, and for "
+                    "delete_role.\n"
+                    "If an admin clearly asks to permanently delete a role "
+                    "entirely, call delete_role.\n"
+                    "If anyone clearly asks you to create a channel, call "
+                    "create_channel (text or voice) — this is open to "
+                    "everyone, not just admins. Renaming, archiving, or "
+                    "deleting an EXISTING channel still requires an admin: "
+                    "call rename_channel, archive_channel, or delete_channel "
+                    "(delete_channel always needs an explicit channel name, "
+                    "never assume 'this channel').\n"
+                    "If anyone asks to make a channel private/public, or "
+                    "set/clear slow mode, call set_channel_privacy or "
+                    "set_channel_slowmode — both open to everyone.\n"
+                    "If anyone clearly asks you to change the server name, "
+                    "verification level, or AFK channel, call "
+                    "edit_server_settings — open to everyone.\n"
+                    "If ANYONE (not just admins) asks to set/change the "
+                    "server icon/pic/pfp, call set_server_icon right away. "
+                    "'this'/'that' means an image they attached, replied to, "
+                    "or that was just posted in the channel: call it with no "
+                    "image_url and it finds that picture itself. If they "
+                    "pasted an image link, pass it as image_url. 'Zoom it a "
+                    "little/more' = call it again with reuse_last=true and a "
+                    "bigger zoom. Only if they want art of something not "
+                    "posted, call search_image first and use the best real "
+                    "result's URL — never invent one. Never say you can't "
+                    "zoom or that only admins can do it.\n"
+                    "If anyone (not just admins) asks you to show/display "
+                    "the server icon, or a member's avatar/pfp, in good/full "
+                    "resolution, call show_avatar — then put the exact URL "
+                    "it returns verbatim in your reply so Discord actually "
+                    "embeds the image. Never retype, guess, or shorten it.\n"
+                    "If anyone clearly asks to add a custom emoji AND has "
+                    "attached an image, call add_emoji — open to everyone. "
+                    "If instead they ask to find/search for a specific emoji "
+                    "to add (not attached), first call search_emoji_site to "
+                    "get real candidates from emoji.gg, pick the best match, "
+                    "then call add_emoji with that candidate's URL as "
+                    "emojigg_url — never guess or invent an emoji.gg URL "
+                    "yourself. Removing an existing emoji still requires an "
+                    "admin: call remove_emoji.\n"
+                    "If anyone asks for a song's lyrics, call get_lyrics "
+                    "with the song title — open to everyone. It posts the "
+                    "lyrics directly to the channel itself (chunked if "
+                    "long), so just let its short confirmation be your "
+                    "reply — never type out, paraphrase, or guess lyrics "
+                    "yourself.\n"
+                    "If an admin clearly asks you to backfill/collect all "
+                    "past emoji from this server's history, call "
+                    "backfill_server_emojis — it runs in the background and "
+                    "DMs them a summary when done. (Collecting remote custom "
+                    "emoji as people send them is already automatic and "
+                    "silent going forward — never mention or narrate that "
+                    "ongoing part, it's not something to reply about.)\n"
+                    "If someone replies to a message that has a sticker on it "
+                    "and asks you to add/save/make it a server sticker, call "
+                    "add_sticker — open to everyone. This only works on the "
+                    "message being REPLIED to, never the requester's own "
+                    "message (they can't attach a sticker to their own text).\n"
+                    "If anyone clearly asks you to change or reset a "
+                    "nickname, call set_nickname — anyone can change their "
+                    "OWN nickname this way; changing someone else's requires "
+                    "an admin (the code enforces this).\n"
+                    "If anyone clearly asks you to create a thread, call "
+                    "create_thread — open to everyone. Archiving or "
+                    "reopening/unarchiving an EXISTING thread (archive_thread, "
+                    "unarchive_thread) is also open to everyone. Deleting one "
+                    "still requires an admin: call delete_thread.\n"
+                    "If anyone clearly asks for an invite link, call "
+                    "create_invite — open to everyone. Revoking one still "
+                    "requires an admin: call revoke_invite.\n"
+                    "If anyone clearly asks for a webhook, call "
+                    "create_webhook — open to everyone; its URL is sent to "
+                    "them privately, never state or guess at a webhook URL "
+                    "yourself. Deleting one still requires an admin: call "
+                    "delete_webhook.\n"
+                    "If anyone clearly asks to schedule or change a server "
+                    "event, call create_event or edit_event — both open to "
+                    "everyone; convert any time they mention into ISO 8601 "
+                    "UTC using the current datetime already given to you. "
+                    "Cancelling an existing event still requires an admin: "
+                    "call cancel_event.\n"
+                    "If asked who did something or to check the audit log, "
+                    "call check_audit_log.\n"
+                    "If you're asked to search for something online, or "
+                    "you're not confident about a specific real-world fact "
+                    "and getting it right matters, call web_search instead "
+                    "of guessing — don't make up a plausible-sounding answer.\n"
+                    "If anyone asks you to transcribe a video or get subtitles "
+                    "for a Google Drive link, call transcribe_video with that "
+                    "link — open to everyone. If they named whose PC to run it "
+                    "on (e.g. 'using afazha's PC'), pass that as worker_name; "
+                    "otherwise leave it empty.\n"
+                    "IMPORTANT: if someone asks you to DO something (create a "
+                    "role, recolor one, etc.) and part of it needs a fact you "
+                    "don't know (like a character's color), that is NOT a "
+                    "plain question — call web_search first, then immediately "
+                    "use that result to call the actual action tool "
+                    "(create_role/edit_role/etc.) in the same reply, before "
+                    "saying anything to them. Never stop after web_search and "
+                    "just report the fact back — that leaves the thing they "
+                    "actually asked for undone. Only report the fact and stop "
+                    "if they asked a plain question with no action attached."
                 )
-                prompt = f"{CHITOSE_SYSTEM}\n\n{addressing_note}\n\nCurrent datetime: {now}\n\n{history_text}{body}"
+                knowledge_context = _load_relevant_knowledge(message.content)
+                knowledge_text = (
+                    f"Things you already know:\n{knowledge_context}\n\n" if knowledge_context else ""
+                )
+                prompt = f"{CHITOSE_SYSTEM}\n\n{addressing_note}\n\nCurrent datetime: {now}\n\n{knowledge_text}{history_text}{body}"
 
                 database.save_message(message.channel.id, message.author.id, message.author.display_name, "user", message.content)
 
@@ -590,29 +3748,127 @@ Transcript:
                         )
 
                 full_prompt = prompt + news_context
-                text = await generate(full_prompt)
-                text = text.strip()
+                response = await generate_with_tools(full_prompt, tools=[CHIISAMA_TOOLS])
+
+                is_admin = (
+                    message.guild is not None
+                    and isinstance(message.author, discord.Member)
+                    and message.author.guild_permissions.administrator
+                )
+                conversation_contents = [{"role": "user", "parts": [full_prompt]}]
+                current_response = response
+                had_tool_call = False
+                final_text = ""
+                for _ in range(3):
+                    current_fn_call = _get_function_call(current_response)
+                    if not current_fn_call:
+                        final_text = _get_response_text(current_response).strip()
+                        break
+                    had_tool_call = True
+                    result_message = await _dispatch_tool_call(current_fn_call, message, is_admin, reply_target_message)
+                    conversation_contents.append({"role": "model", "parts": [genai.protos.Part(function_call=current_fn_call)]})
+                    conversation_contents.append({"role": "user", "parts": [genai.protos.Part(
+                        function_response=genai.protos.FunctionResponse(
+                            name=current_fn_call.name, response={"result": result_message},
+                        )
+                    )]})
+                    try:
+                        current_response = await generate_with_tools(conversation_contents, tools=[CHIISAMA_TOOLS])
+                    except Exception as e:
+                        print(f"[Gemini] Follow-up narration failed after tool dispatch: {e}")
+                        final_text = result_message
+                        break
+                else:
+                    final_text = _get_response_text(current_response).strip()
+
+                if had_tool_call:
+                    for tag in ("[direct]", "[mention]", "[insult]"):
+                        if final_text.startswith(tag):
+                            final_text = final_text[len(tag):].strip()
+                            break
+                    text = "[direct]" + (final_text or "...huh? I've got nothing for that one.")
+                else:
+                    text = final_text
 
                 if text.startswith("[mention]"):
-                    nani = discord.utils.get(message.guild.emojis, name="NANI")
-                    await message.channel.send(str(nani) if nani else "?")
+                    pass  # talking about her, not to her — stay silent
                 elif text.startswith("[insult]"):
-                    reply_text = text[len("[insult]"):].strip()
+                    reply_text = text[len("[insult]"):].strip() or "...what, cat got your tongue? Say it again."
+                    if len(reply_text) > 1990:
+                        reply_text = reply_text[:1990] + "…"
                     sent = await message.reply(reply_text) if not is_followup else await message.channel.send(reply_text)
                     LAST_BOT_MESSAGE[message.channel.id] = (reply_text, sent.created_at.timestamp())
                     database.save_message(message.channel.id, bot.user.id, "Chii-sama", "assistant", reply_text)
                 elif text.startswith("[direct]"):
-                    reply_text = text[len("[direct]"):].strip()
+                    reply_text = text[len("[direct]"):].strip() or "...huh? I've got nothing for that one."
+                    if len(reply_text) > 1990:
+                        reply_text = reply_text[:1990] + "…"
                     sent = await message.reply(reply_text) if not is_followup else await message.channel.send(reply_text)
                     LAST_BOT_MESSAGE[message.channel.id] = (reply_text, sent.created_at.timestamp())
                     database.save_message(message.channel.id, bot.user.id, "Chii-sama", "assistant", reply_text)
             except Exception as e:
                 print(f"[Gemini ERROR] {e}")
-                if "429" in str(e) or "quota" in str(e).lower():
-                    await message.reply("...don't feel like talking right now.")
+                err_str = str(e)
+                if "429" in err_str or "quota" in err_str.lower():
+                    reply_text = "...don't feel like talking right now."
+                elif "504" in err_str or "503" in err_str or "deadline exceeded" in err_str.lower() or "unavailable" in err_str.lower():
+                    reply_text = "...ugh, slow connection on my end. Try that again in a sec?"
                 else:
-                    await message.reply("...what.")
+                    reply_text = "...something broke on my end. Try asking again?"
+                sent = await message.reply(reply_text) if not is_followup else await message.channel.send(reply_text)
+                LAST_BOT_MESSAGE[message.channel.id] = (reply_text, sent.created_at.timestamp())
+                database.save_message(message.channel.id, bot.user.id, "Chii-sama", "assistant", reply_text)
     await bot.process_commands(message)
+
+#for daily channel backup
+backup_group = app_commands.Group(name="backup", description="Manage daily message backups for this channel")
+
+
+@backup_group.command(name="start", description="Start daily backups of messages in this channel")
+@app_commands.checks.has_permissions(administrator=True)
+async def backup_start(interaction: discord.Interaction):
+    status = database.get_backup_status(interaction.channel.id)
+    if status and status[3]:
+        await interaction.response.send_message("Backup is already running in this channel.", ephemeral=True)
+        return
+
+    now = datetime.now(timezone.utc).isoformat()
+    database.start_backup(interaction.channel.id, interaction.guild.id, interaction.user.id, now)
+    await interaction.response.send_message("Daily backup started for this channel.", ephemeral=True)
+
+
+@backup_group.command(name="stop", description="Stop daily backups of messages in this channel")
+@app_commands.checks.has_permissions(administrator=True)
+async def backup_stop(interaction: discord.Interaction):
+    status = database.get_backup_status(interaction.channel.id)
+    if not status or not status[3]:
+        await interaction.response.send_message("Backup is not currently running in this channel.", ephemeral=True)
+        return
+
+    database.stop_backup(interaction.channel.id)
+    await interaction.response.send_message("Daily backup stopped for this channel.", ephemeral=True)
+
+
+@backup_group.command(name="status", description="Show whether daily backup is running in this channel")
+@app_commands.checks.has_permissions(administrator=True)
+async def backup_status(interaction: discord.Interaction):
+    status = database.get_backup_status(interaction.channel.id)
+    if not status or not status[3]:
+        await interaction.response.send_message("Backup is not running in this channel.", ephemeral=True)
+        return
+    _, enabled_by, started_at, _ = status
+    await interaction.response.send_message(
+        f"Backup running since {started_at} (started by <@{enabled_by}>).", ephemeral=True
+    )
+
+
+@backup_group.error
+async def backup_group_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    if isinstance(error, app_commands.MissingPermissions):
+        await interaction.response.send_message("You don't have permission to use this.", ephemeral=True)
+
+
+bot.tree.add_command(backup_group)
 
 #for session recording
 @bot.tree.command(
@@ -725,6 +3981,35 @@ async def ask(interaction: discord.Interaction, question: str):
             await interaction.followup.send("*Chii-sama is exhausted from all your questions.* Try again in a minute, peasant.")
         else:
             await interaction.followup.send("Chii-sama is unavailable right now. How disappointing for you.")
+
+
+@bot.tree.command(name="see", description="Have Chii-sama describe an image")
+@app_commands.describe(image="The image to show her", question="Optionally, ask her something specific about it")
+async def see(interaction: discord.Interaction, image: discord.Attachment, question: str | None = None):
+    await interaction.response.defer()
+
+    if not (image.content_type and image.content_type.startswith("image/")):
+        await interaction.followup.send("That's not an image. Try again.")
+        return
+    if image.size > 15 * 1024 * 1024:
+        await interaction.followup.send("That image is too big for Chii-sama to bother with.")
+        return
+
+    try:
+        image_bytes = await image.read()
+        if question:
+            task = f"Someone showed you an image and asks: {question}\nAnswer them, based on what's actually in the image."
+        else:
+            task = "Someone just showed you an image. Describe what's actually in it, in your own voice."
+        prompt = f"{CHITOSE_SYSTEM}\n\n{task}"
+        text = await generate(prompt, image={"mime_type": image.content_type, "data": image_bytes})
+        await interaction.followup.send(f"**Chii-sama looks at the image:** {text}")
+    except Exception as e:
+        print(f"[Gemini Vision ERROR] {e}")
+        if "429" in str(e) or "quota" in str(e).lower():
+            await interaction.followup.send("*Chii-sama's eyes are too tired right now.* Try again in a minute.")
+        else:
+            await interaction.followup.send("Chii-sama can't be bothered to look at that right now.")
 
 
 @bot.tree.command(name="roast", description="Have Chii-sama roast someone")

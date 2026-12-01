@@ -110,6 +110,30 @@ def init_db():
             FOREIGN KEY (session_log_id) REFERENCES session_log(id)
         )
     """)
+    #for daily channel backup
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS backup_channels (
+            channel_id INTEGER PRIMARY KEY,
+            guild_id INTEGER NOT NULL,
+            enabled_by INTEGER NOT NULL,
+            started_at TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1
+        )
+    """)
+    #for collecting remote custom emoji people send into our own server emoji
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS collected_emojis (
+            source_emoji_id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            animated INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL,
+            guild_emoji_id INTEGER,
+            file_path TEXT,
+            first_seen_at TEXT NOT NULL,
+            first_seen_by INTEGER,
+            first_seen_channel_id INTEGER
+        )
+    """)
     conn.commit()
     try:
         c.execute("ALTER TABLE qj_main_quests ADD COLUMN channel_message_id INTEGER")
@@ -117,6 +141,109 @@ def init_db():
     except Exception:
         pass
     _seed_quest_data(conn)
+    conn.close()
+
+#for daily channel backup
+def start_backup(channel_id: int, guild_id: int, enabled_by: int, started_at: str):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute(
+        """
+        INSERT OR REPLACE INTO backup_channels
+        (channel_id, guild_id, enabled_by, started_at, enabled)
+        VALUES (?, ?, ?, ?, 1)
+        """,
+        (channel_id, guild_id, enabled_by, started_at),
+    )
+    conn.commit()
+    conn.close()
+
+
+def stop_backup(channel_id: int):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("UPDATE backup_channels SET enabled = 0 WHERE channel_id = ?", (channel_id,))
+    conn.commit()
+    conn.close()
+
+
+def get_backup_status(channel_id: int):
+    """Returns (guild_id, enabled_by, started_at, enabled) or None if never configured."""
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute(
+        "SELECT guild_id, enabled_by, started_at, enabled FROM backup_channels WHERE channel_id = ?",
+        (channel_id,),
+    )
+    row = c.fetchone()
+    conn.close()
+    return row
+
+
+def get_enabled_backup_channels() -> list[tuple[int, int]]:
+    """Returns [(channel_id, guild_id), ...] for all channels with backup currently enabled."""
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("SELECT channel_id, guild_id FROM backup_channels WHERE enabled = 1")
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def get_backup_channels_for_guild(guild_id: int) -> list[int]:
+    """Returns channel_ids ever configured for backup in this guild (regardless
+    of current enabled state — historical files are still searchable)."""
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("SELECT channel_id FROM backup_channels WHERE guild_id = ?", (guild_id,))
+    rows = [r[0] for r in c.fetchall()]
+    conn.close()
+    return rows
+
+#for collecting remote custom emoji people send into our own server emoji
+def get_collected_emoji(source_emoji_id: int) -> dict | None:
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute(
+        "SELECT source_emoji_id, name, animated, status, guild_emoji_id, file_path "
+        "FROM collected_emojis WHERE source_emoji_id = ?",
+        (source_emoji_id,),
+    )
+    row = c.fetchone()
+    conn.close()
+    if not row:
+        return None
+    return {
+        "source_emoji_id": row[0], "name": row[1], "animated": bool(row[2]),
+        "status": row[3], "guild_emoji_id": row[4], "file_path": row[5],
+    }
+
+
+def is_emoji_name_taken(name: str) -> bool:
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("SELECT 1 FROM collected_emojis WHERE name = ? LIMIT 1", (name,))
+    row = c.fetchone()
+    conn.close()
+    return row is not None
+
+
+def record_collected_emoji(
+    source_emoji_id: int, name: str, animated: bool, status: str,
+    guild_emoji_id: int | None, file_path: str | None,
+    seen_at: str, seen_by: int, channel_id: int,
+):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute(
+        """INSERT OR IGNORE INTO collected_emojis
+           (source_emoji_id, name, animated, status, guild_emoji_id, file_path,
+            first_seen_at, first_seen_by, first_seen_channel_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (source_emoji_id, name, int(animated), status, guild_emoji_id, file_path,
+         seen_at, seen_by, channel_id),
+    )
+    conn.commit()
     conn.close()
 
 #for session recording
