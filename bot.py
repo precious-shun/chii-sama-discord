@@ -304,6 +304,19 @@ def _image_search(query: str, max_results: int = 5) -> str:
 
 
 _recent_reaction_gifs: list = []
+# Unrequested GIFs: only when someone is talking to her directly (name, @mention,
+# reply to her; not the 60 s follow-up), never in a turn where she did a server
+# action, and at most one per channel per _GIF_COOLDOWN. Asked-for GIFs always go.
+_GIF_COOLDOWN = 45 * 60
+_GIF_ASK_RE = re.compile(r"\bgifs?\b|\breact(ion)?s?\b|リアクション", re.I)
+_last_auto_gif: dict[int, float] = {}
+_gif_turn: dict[int, dict] = {}  # message id -> {"addressed", "actions"} for the current reply
+_GIF_QUIET_TOOLS = {  # read-only / chatty tools that don't count as a server action
+    "send_reaction_gif", "web_search", "search_image", "read_link", "show_avatar",
+    "search_server_history", "get_lyrics", "list_lovelive_concerts", "search_lovelive_site",
+    "search_emoji_site", "see", "resolve_member_mention", "list_images", "inspect_images",
+    "compose_image", "generate_art", "post_image", "save_knowledge",
+}
 
 
 def _pick_reaction_gif(mood: str, series: str = "") -> str:
@@ -1327,10 +1340,13 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
         description=(
             "Pick a reaction GIF from your saved collection (anime reaction "
             "GIFs, e.g. Girlish Number) to send with your reply. Open to "
-            "everyone. Use it when someone asks for a GIF/reaction, or now "
-            "and then on your own when a GIF fits the mood (smug, happy, "
-            "disgusted, sleepy, thinking, thumbs up, laughing...), but don't "
-            "overdo it. Put the returned URL verbatim on its own line in your "
+            "everyone. Use it when someone asks for a GIF/reaction, or rarely "
+            "on your own in light, casual chat with someone talking to you "
+            "when a GIF says it better than words (teasing, cringe, goodnight, "
+            "praise, showing off their work, a genuinely funny joke). Not in "
+            "serious/sad talk, not after admin actions, not on long useful "
+            "answers. If it says 'No GIF this time', just reply in words. "
+            "Put the returned URL verbatim on its own line in your "
             "reply so Discord plays it; never retype or invent GIF links. "
             "mood='list' shows what series and moods are saved."
         ),
@@ -4149,7 +4165,23 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
             result_message = f"Couldn't set that icon: {e}"
     elif fn_call.name == "send_reaction_gif":
         args = dict(fn_call.args)
-        result_message = _pick_reaction_gif(args.get("mood") or "", args.get("series") or "")
+        mood = (args.get("mood") or "").strip()
+        asked = bool(_GIF_ASK_RE.search(message.content or "")) or mood.lower() == "list"
+        turn = _gif_turn.get(message.id, {})
+        block = None
+        if not asked:
+            if not turn.get("addressed"):
+                block = "they weren't talking to you directly"
+            elif turn.get("actions"):
+                block = "you did a server action this turn, keep it plain"
+            elif time.time() - _last_auto_gif.get(message.channel.id, 0) < _GIF_COOLDOWN:
+                block = "you already sent an unrequested GIF in this channel recently"
+        if block:
+            result_message = f"No GIF this time ({block}). Reply with words only and don't mention GIFs."
+        else:
+            result_message = _pick_reaction_gif(mood, args.get("series") or "")
+            if not asked and "https://" in result_message:
+                _last_auto_gif[message.channel.id] = time.time()
     elif fn_call.name == "show_avatar":
         args = dict(fn_call.args)
         target = (args.get("target") or "").strip().lower()
@@ -5080,7 +5112,16 @@ Transcript:
                         final_text = _get_response_text(current_response).strip()
                         break
                     had_tool_call = True
+                    _gif_turn.setdefault(message.id, {
+                        "addressed": bool(TRIGGER_PATTERN.search(message.content or "")
+                                          or bot.user.mentioned_in(message) or is_reply_to_bot),
+                        "actions": False,
+                    })
+                    while len(_gif_turn) > 50:
+                        _gif_turn.pop(next(iter(_gif_turn)))
                     result_message = await _dispatch_tool_call(current_fn_call, message, is_admin, reply_target_message)
+                    if current_fn_call.name not in _GIF_QUIET_TOOLS:
+                        _gif_turn[message.id]["actions"] = True
                     conversation_contents.append({"role": "model", "parts": [genai.protos.Part(function_call=current_fn_call)]})
                     conversation_contents.append({"role": "user", "parts": [genai.protos.Part(
                         function_response=genai.protos.FunctionResponse(
