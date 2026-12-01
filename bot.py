@@ -313,7 +313,7 @@ _last_auto_gif: dict[int, float] = {}
 _gif_turn: dict[int, dict] = {}  # message id -> {"addressed", "actions"} for the current reply
 _GIF_QUIET_TOOLS = {  # read-only / chatty tools that don't count as a server action
     "send_reaction_gif", "web_search", "search_image", "read_link", "show_avatar",
-    "search_server_history", "get_lyrics", "list_lovelive_concerts", "search_lovelive_site",
+    "search_server_history", "find_image_in_history", "get_lyrics", "list_lovelive_concerts", "search_lovelive_site",
     "search_emoji_site", "see", "resolve_member_mention", "list_images", "inspect_images",
     "compose_image", "generate_art", "post_image", "save_knowledge",
 }
@@ -931,22 +931,51 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
     FunctionDeclaration(
         name="search_server_history",
         description=(
-            "Search past backed-up messages in this server for something "
-            "specific — a file someone posted, a link, an announcement, or "
-            "something discussed before. Only call this when the user is "
-            "asking you to look back at history (e.g. 'didn't I post X', "
-            "'do you have the link for Y', 'what did we say about Z') and "
-            "you don't already know the answer from your knowledge base."
+            "Search past backed-up messages in this server: a file or link "
+            "someone posted, an announcement, something discussed before, or "
+            "everything a certain person posted. Filters: author (any name: "
+            "username, nickname, display name, even an old one, or an "
+            "@mention; it's matched to their Discord account), images_only, "
+            "and a date range. Keywords are optional when a filter is given "
+            "(then you get their newest messages). Results include a jump "
+            "link for each message. If you're looking for a PICTURE by what's "
+            "in it, use find_image_in_history instead, because images usually "
+            "have no text to match. Call this when someone asks you to look "
+            "back at history and you don't already know the answer."
         ),
         parameters={
             "type": "object",
             "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Short search query — keywords describing what to look for.",
-                },
+                "query": {"type": "string", "description": "Keywords to look for in the message text/filenames. Can be empty if author/images_only/dates are given."},
+                "author": {"type": "string", "description": "Only messages from this person (any of their names, or an @mention). Empty = anyone."},
+                "images_only": {"type": "boolean", "description": "Only messages with an image attached."},
+                "after": {"type": "string", "description": "Only on/after this date, YYYY-MM-DD."},
+                "before": {"type": "string", "description": "Only on/before this date, YYYY-MM-DD."},
+                "limit": {"type": "integer", "description": "How many results (default 8, max 25)."},
             },
-            "required": ["query"],
+        },
+    ),
+    FunctionDeclaration(
+        name="find_image_in_history",
+        description=(
+            "Find a picture someone posted in this server before by LOOKING "
+            "at the images (e.g. 'the image fuchidayoona sent listing every "
+            "Love Live member', 'that screenshot of the setlist'). Fetches "
+            "the backed-up images (optionally only from one person / a date "
+            "range), views them on numbered contact sheets, and returns the "
+            "matches with message jump links; matches go on the studio shelf "
+            "so you can inspect_images or post_image them. Takes ~30-90 s, "
+            "so tell them you're looking. Narrow with author/dates when you can."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "description": {"type": "string", "description": "What the picture shows, as specifically as possible."},
+                "author": {"type": "string", "description": "Who posted it (any name or @mention). Empty = anyone."},
+                "after": {"type": "string", "description": "Only on/after this date, YYYY-MM-DD."},
+                "before": {"type": "string", "description": "Only on/before this date, YYYY-MM-DD."},
+            },
+            "required": ["description"],
         },
     ),
     FunctionDeclaration(
@@ -2320,13 +2349,12 @@ def _load_relevant_knowledge(query_text: str, max_files: int = 3, max_chars: int
     return "\n".join(blocks)
 
 
-def _search_server_history(guild_id: int, query: str, limit: int = 5) -> list[dict]:
-    query_tokens = _tokenize(query)
-    if not query_tokens:
-        return []
-    channel_ids = database.get_backup_channels_for_guild(guild_id)
-    scored = []
-    for channel_id in channel_ids:
+_IMG_EXT = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+
+
+def _history_records(guild_id: int):
+    """Yield (channel_id, record) for every backed-up message in this guild."""
+    for channel_id in database.get_backup_channels_for_guild(guild_id):
         channel_dir = os.path.join(BACKUP_DIR, str(channel_id))
         if not os.path.isdir(channel_dir):
             continue
@@ -2341,23 +2369,206 @@ def _search_server_history(guild_id: int, query: str, limit: int = 5) -> list[di
             except Exception:
                 continue
             for record in records:
-                haystack = record.get("content", "") + " " + " ".join(
-                    a.get("filename", "") for a in record.get("attachments", [])
-                )
-                score = len(query_tokens & _tokenize(haystack))
-                if score > 0:
-                    scored.append((score, record.get("created_at", ""), channel_id, record))
+                yield channel_id, record
+
+
+def _record_has_image(record: dict) -> bool:
+    return any(a.get("filename", "").lower().endswith(_IMG_EXT) for a in record.get("attachments", []))
+
+
+def _history_filter(record: dict, author_ids: set | None, images_only: bool,
+                    after: str, before: str) -> bool:
+    if author_ids is not None and record.get("author_id") not in author_ids:
+        return False
+    if images_only and not _record_has_image(record):
+        return False
+    day = (record.get("created_at") or "")[:10]
+    if after and day < after:
+        return False
+    if before and day > before:
+        return False
+    return True
+
+
+def _search_server_history(guild_id: int, query: str, limit: int = 5,
+                           author_ids: set | None = None, images_only: bool = False,
+                           after: str = "", before: str = "") -> list[dict]:
+    """Keyword search over backed-up messages, optionally limited to some
+    authors (by id), messages with images, and a YYYY-MM-DD date range. With no
+    keywords but some filter, returns the newest matching messages."""
+    query_tokens = _tokenize(query or "")
+    if not query_tokens and author_ids is None and not images_only and not after and not before:
+        return []
+    scored = []
+    for channel_id, record in _history_records(guild_id):
+        if not _history_filter(record, author_ids, images_only, after, before):
+            continue
+        haystack = record.get("content", "") + " " + " ".join(
+            a.get("filename", "") for a in record.get("attachments", [])
+        )
+        score = len(query_tokens & _tokenize(haystack)) if query_tokens else 1
+        if score > 0:
+            scored.append((score, record.get("created_at", ""), channel_id, record))
     scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
     results = []
     for _, _, channel_id, record in scored[:limit]:
         results.append({
             "channel_id": channel_id,
+            "message_id": record.get("message_id"),
             "author_name": record.get("author_name", "Unknown"),
             "created_at": record.get("created_at", ""),
             "content": record.get("content", ""),
             "attachments": record.get("attachments", []),
         })
     return results
+
+
+async def _resolve_author_ids(guild: discord.Guild, name: str) -> tuple[set, list[str]]:
+    """Every member id a name could mean: @mention, raw id, username / global
+    name / nickname via Discord's member search, and old display names in the
+    backups (people rename a lot). Returns (ids, human-readable labels)."""
+    name = (name or "").strip().lstrip("@")
+    ids: dict[int, str] = {}
+    m = re.match(r"^<@!?(\d+)>$", name) or re.match(r"^(\d{15,21})$", name)
+    if m:
+        ids[int(m.group(1))] = name
+    elif name:
+        try:
+            route = discord.http.Route("GET", "/guilds/{guild_id}/members/search", guild_id=guild.id)
+            for mem in await bot.http.request(route, params={"query": name, "limit": 10}):
+                u = mem["user"]
+                ids[int(u["id"])] = (f"{mem.get('nick') or u.get('global_name') or u['username']}"
+                                     f" (username {u['username']})")
+        except Exception as e:
+            print(f"[history] member search failed: {e}")
+        low = name.lower()
+        for _, record in _history_records(guild.id):
+            aid = record.get("author_id")
+            an = (record.get("author_name") or "").lower()
+            if aid and aid not in ids and low and (an == low or (len(low) >= 4 and low in an)):
+                ids[aid] = f"{record.get('author_name')} (old display name)"
+    return set(ids), sorted(set(ids.values()))
+
+
+def _msg_link(guild_id: int, channel_id, message_id) -> str:
+    return f"https://discord.com/channels/{guild_id}/{channel_id}/{message_id}"
+
+
+async def _find_image_in_history(message: discord.Message, description: str, author: str = "",
+                                 after: str = "", before: str = "", max_images: int = 120) -> str:
+    """Look at past images (newest first) on numbered contact sheets and ask the
+    vision model which ones match the description. Shelves the matches."""
+    guild = message.guild
+    author_ids, labels = (None, [])
+    if author:
+        author_ids, labels = await _resolve_author_ids(guild, author)
+        if not author_ids:
+            return f"Couldn't find anyone matching '{author}' (checked usernames, nicknames and old display names)."
+    cands = [(r.get("created_at", ""), ch, r) for ch, r in _history_records(guild.id)
+             if _history_filter(r, author_ids, True, after, before)]
+    if not cands:
+        who = f" from {', '.join(labels)}" if labels else ""
+        return f"No backed-up images{who} in that range."
+    cands.sort(key=lambda x: x[0], reverse=True)
+    total = len(cands)
+    cands = cands[:max_images]
+    loop = asyncio.get_event_loop()
+
+    def _thumb(url: str):
+        from PIL import Image
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        im = Image.open(io.BytesIO(urllib.request.urlopen(req, timeout=20).read()))
+        im.seek(0)
+        im = im.convert("RGB")
+        im.thumbnail((240, 240))
+        return im
+
+    # Fresh URLs: backed-up Discord CDN links expire, so refetch each message.
+    chans: dict = {}
+    for _, ch_id, _ in cands:
+        if ch_id not in chans:
+            try:
+                chans[ch_id] = bot.get_channel(ch_id) or await bot.fetch_channel(ch_id)
+            except Exception:
+                chans[ch_id] = None
+    sem = asyncio.Semaphore(6)
+
+    async def _load(created, ch_id, r):
+        ch = chans.get(ch_id)
+        if ch is None:
+            return []
+        async with sem:
+            try:
+                msg = await ch.fetch_message(r["message_id"])
+            except Exception:
+                return []
+            out = []
+            for a in msg.attachments:
+                if not (a.content_type or "").startswith("image") and not a.filename.lower().endswith(_IMG_EXT):
+                    continue
+                purl = a.proxy_url + ("&" if "?" in a.proxy_url else "?") + "width=320&height=320"
+                try:
+                    th = await loop.run_in_executor(None, lambda u=purl: _thumb(u))
+                except Exception:
+                    continue
+                out.append((created, ch_id, msg.id, r.get("author_name", ""), a.url, th))
+            return out
+
+    items = [it for group in await asyncio.gather(*(_load(*c) for c in cands)) for it in group]
+
+    if not items:
+        return "Found image messages but couldn't load any of them (deleted?)."
+
+    def _sheet(chunk, start):
+        from PIL import Image, ImageDraw, ImageFont
+        W, H = 240, 262
+        sheet = Image.new("RGB", (5 * W, ((len(chunk) + 4) // 5) * H), "white")
+        d = ImageDraw.Draw(sheet)
+        try:
+            font = ImageFont.truetype(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts", "DelaGothicOne-Regular.ttf"), 18)
+        except Exception:
+            font = None
+        for j, it in enumerate(chunk):
+            x, y = (j % 5) * W, (j // 5) * H
+            sheet.paste(it[5], (x, y + 22))
+            d.text((x + 4, y + 1), f"#{start + j + 1}", fill="red", font=font)
+        buf = io.BytesIO()
+        sheet.save(buf, "JPEG", quality=82)
+        return buf.getvalue()
+
+    matches, looked = [], 0
+    for k in range(0, len(items), 20):
+        chunk = items[k:k + 20]
+        data = await loop.run_in_executor(None, lambda c=chunk, s=k: _sheet(c, s))
+        prompt = (
+            "This is a numbered contact sheet of images people posted in a Discord server "
+            f"(numbers in red, top-left of each). Which numbers match this description: \"{description}\"?\n"
+            "Answer with ONLY the matching numbers like '#12, #15' (best match first), "
+            "or exactly NONE if nothing clearly matches. No other text."
+        )
+        try:
+            answer = await generate(prompt, timeout=90, image={"mime_type": "image/jpeg", "data": data})
+        except Exception as e:
+            answer = f"error {e}"
+        looked += len(chunk)
+        for num in re.findall(r"#?(\d{1,3})", answer if "NONE" not in answer.upper() else ""):
+            i = int(num) - 1
+            if k <= i < k + len(chunk) and items[i] not in matches:
+                matches.append(items[i])
+        if matches:
+            break
+
+    who = f" from {', '.join(labels)}" if labels else ""
+    if not matches:
+        more = f" ({total - len(cands)} older ones not checked; narrow the dates to reach them)" if total > len(cands) else ""
+        return f"Looked at {looked} images{who} and none matched '{description}'{more}."
+    lines = []
+    for created, ch_id, mid, aname, url, _ in matches[:4]:
+        sid = studio.add(message.channel.id, url=url, source="history",
+                         note=f"{aname} {created[:10]}: {description[:80]}")
+        lines.append(f"- {sid}: posted by {aname} on {created[:10]} - {_msg_link(guild.id, ch_id, mid)}")
+    return (f"Looked at {looked} images{who}. Matches (best first; now on the studio shelf, "
+            "use inspect_images to double-check or post_image to show it):\n" + "\n".join(lines))
 
 
 async def _resolve_member(guild: discord.Guild, name: str) -> dict | None:
@@ -3768,19 +3979,42 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
             )
     elif fn_call.name == "search_server_history":
         args = dict(fn_call.args)
-        matches = _search_server_history(message.guild.id, args.get("query", ""))
-        if matches:
-            lines = []
-            for m in matches:
-                chan = bot.get_channel(m["channel_id"])
-                chan_name = chan.name if chan else str(m["channel_id"])
-                att = " ".join(a["url"] for a in m["attachments"]) if m["attachments"] else ""
-                lines.append(
-                    f"[#{chan_name}, {m['created_at']}] {m['author_name']}: {m['content']} {att}".strip()
-                )
-            result_message = "Found these past messages (copy any URL exactly as given):\n" + "\n".join(lines)
+        author = str(args.get("author") or "").strip()
+        author_ids, labels = (None, [])
+        if author:
+            author_ids, labels = await _resolve_author_ids(message.guild, author)
+        if author and not author_ids:
+            result_message = f"Couldn't find anyone matching '{author}' (checked usernames, nicknames and old display names)."
         else:
-            result_message = "No matching messages found in the backed-up history."
+            try:
+                limit = max(1, min(25, int(args.get("limit") or 8)))
+            except (TypeError, ValueError):
+                limit = 8
+            matches = _search_server_history(
+                message.guild.id, str(args.get("query") or ""), limit=limit,
+                author_ids=author_ids, images_only=bool(args.get("images_only")),
+                after=str(args.get("after") or "")[:10], before=str(args.get("before") or "")[:10])
+            who = f" (author matched: {', '.join(labels)})" if labels else ""
+            if matches:
+                lines = []
+                for m in matches:
+                    chan = bot.get_channel(m["channel_id"])
+                    chan_name = chan.name if chan else str(m["channel_id"])
+                    att = " ".join(a["filename"] for a in m["attachments"]) if m["attachments"] else ""
+                    link = _msg_link(message.guild.id, m["channel_id"], m["message_id"]) if m.get("message_id") else ""
+                    lines.append(
+                        f"[#{chan_name}, {m['created_at'][:16]}] {m['author_name']}: {m['content'][:300]} "
+                        f"{('[files: ' + att + ']') if att else ''} {link}".strip()
+                    )
+                result_message = (f"Found these past messages{who} (give people the jump link; copy it exactly):\n"
+                                  + "\n".join(lines))
+            else:
+                result_message = f"No matching messages found in the backed-up history{who}."
+    elif fn_call.name == "find_image_in_history":
+        args = dict(fn_call.args)
+        result_message = await _find_image_in_history(
+            message, str(args.get("description") or ""), str(args.get("author") or ""),
+            str(args.get("after") or "")[:10], str(args.get("before") or "")[:10])
     elif fn_call.name == "save_knowledge":
         args = dict(fn_call.args)
         _save_knowledge(args.get("topic", "general"), args.get("fact", "(unspecified)"))
