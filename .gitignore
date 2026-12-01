@@ -17,3 +17,4 @@ download_*.py
 generate_takarabako_data.py
 package_treasure_box.py
 artifact_reads/
+artifact_cache/
