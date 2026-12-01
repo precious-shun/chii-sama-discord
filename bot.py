@@ -30,6 +30,7 @@ from dotenv import load_dotenv
 import google.generativeai as genai
 from google.generativeai.types import FunctionDeclaration, Tool
 import database
+import hermes_bridge
 
 load_dotenv()
 
@@ -742,6 +743,11 @@ async def generate(prompt: str, timeout: int = 30, image: dict | None = None) ->
     """image, when given, is a {"mime_type": ..., "data": <bytes>} part sent
     alongside the text prompt — gemini-2.5/3.5-flash are both multimodal."""
     global _key_index, _model_index
+    if image is None and hermes_bridge.enabled():
+        try:
+            return await hermes_bridge.generate(prompt, timeout=timeout)
+        except hermes_bridge.HermesError:
+            pass  # fall back to Gemini below
     total_attempts = len(GEMINI_KEYS) * len(GEMINI_MODELS)
     content = [prompt, image] if image else prompt
     for _ in range(total_attempts):
@@ -906,6 +912,28 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
                 },
             },
             "required": ["name"],
+        },
+    ),
+    FunctionDeclaration(
+        name="switch_ai_model",
+        description=(
+            "Switch which AI model powers Chii-sama, or check which one is in use. "
+            "Choices: 'sonnet' (Claude Sonnet, default), 'opus' (Claude Opus, smartest "
+            "but slower), 'haiku' (Claude Haiku, fastest), 'gemini' (Google Gemini), or "
+            "'check' to just report the current model. Only call this when someone "
+            "clearly asks to change/switch your model or brain, or asks which model "
+            "you are running on."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "model": {
+                    "type": "string",
+                    "enum": ["sonnet", "opus", "haiku", "gemini", "check"],
+                    "description": "The model to switch to, or 'check'.",
+                },
+            },
+            "required": ["model"],
         },
     ),
     FunctionDeclaration(
@@ -1697,8 +1725,14 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
 
 async def generate_with_tools(contents, tools, timeout: int = 30):
     """Like generate(), but tool-aware: returns the raw genai response object
-    (not .text) so the caller can check for a function_call part."""
+    (not .text) so the caller can check for a function_call part.
+    Tries the Hermes bridge (Claude) first; Gemini is the fallback."""
     global _key_index, _model_index
+    if hermes_bridge.enabled():
+        try:
+            return await hermes_bridge.generate_with_tools(contents, tools, timeout=timeout)
+        except hermes_bridge.HermesError:
+            pass  # fall back to Gemini below
     total_attempts = len(GEMINI_KEYS) * len(GEMINI_MODELS)
     for _ in range(total_attempts):
         for retry in range(2):
@@ -3394,6 +3428,22 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
             result_message = f"Found them: {resolved['mention']} ({resolved['display_name']})"
         else:
             result_message = "Couldn't find a matching member."
+    elif fn_call.name == "switch_ai_model":
+        choice = str(dict(fn_call.args).get("model", "check")).strip().lower()
+        current = hermes_bridge.current_choice()
+        if choice == "check" or choice not in hermes_bridge.MODELS:
+            result_message = f"Currently running on {hermes_bridge.describe(current)}."
+            if os.path.exists(hermes_bridge.OFF_FLAG):
+                result_message += " (The Hermes bridge is switched off by the bot owner, so Gemini is used regardless.)"
+        elif not is_admin:
+            result_message = "Permission denied: only server admins can switch my AI model."
+        elif choice == current:
+            result_message = f"Already running on {hermes_bridge.describe(current)}."
+        else:
+            hermes_bridge.set_choice(choice, by=f"{message.author.display_name} ({message.author.id})")
+            print(f"[AI model] {message.author.display_name} switched {current} -> {choice}")
+            result_message = (f"Switched from {hermes_bridge.describe(current)} to "
+                              f"{hermes_bridge.describe(choice)}. Takes effect from the next message.")
     elif fn_call.name == "delete_message":
         if not is_admin:
             result_message = "Permission denied: only server admins can delete messages."
