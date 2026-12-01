@@ -2393,6 +2393,13 @@ async def on_ready():
         backup_rollover.start()
     if not youtube_watch.is_running():
         youtube_watch.start()
+    if not ll_board_daily.is_running():
+        ll_board_daily.start()
+    if not ll_sheet_daily.is_running():
+        ll_sheet_daily.start()
+    if not os.path.exists(LL_SHEET_SNAPSHOT):
+        asyncio.create_task(_ll_sheet_check(announce=False))   # first-ever run: record only
+    asyncio.create_task(_ll_refresh_board())
     if GUILD_IDS:
         for guild_id in GUILD_IDS:
             guild = discord.Object(id=guild_id)
@@ -2574,6 +2581,477 @@ async def youtube_watch():
 
 @youtube_watch.before_loop
 async def _youtube_watch_wait():
+    await bot.wait_until_ready()
+
+
+# --- Love Live! watch order board ---------------------------------------------
+# (user, 2026-11-22) People post events in #love-live-order-submit as
+#   Group: / Name: / Date: / Type/Location:
+# and Chii-sama keeps ONE message in #love-live-watch-order up to date: sorted
+# by date, passed / today / next / upcoming, refreshed on every change and
+# daily just after midnight UTC+7. The submit channel itself is the data: the
+# board is rebuilt from its whole history each time, so edits, deletes and
+# posts made while the bot was offline are all picked up. Nothing is pre-filled.
+LL_SUBMIT_CHANNEL_ID = 1574098694351880242  # #love-live-order-submit
+LL_BOARD_CHANNEL_ID = 1564711687808876576   # #love-live-watch-order
+LL_BOARD_STATE = os.path.join(BACKUP_DIR, "..", "notes", "ll_watch_board.json")
+LL_TZ = timezone(timedelta(hours=7))         # the group's local time (UTC+7)
+_LL_KEYS = {
+    "group": "group", "grup": "group", "franchise": "group",
+    "name": "name", "event": "name", "title": "name",
+    "date": "date", "tanggal": "date", "day": "date",
+    "type/location": "where", "type / location": "where", "type": "where", "location": "where",
+    "venue": "where", "lokasi": "where", "type/venue": "where",
+}
+_LL_MONTHS = {m: i for i, m in enumerate(
+    ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+_LL_MONTHS.update({"mei": 5, "agu": 8, "agt": 8, "okt": 10, "des": 12, "sept": 9})
+_ll_board_lock = asyncio.Lock()
+# Group emoji (user, 2026-11-22): official logos from Wikimedia Commons (public
+# domain text logos) cut into square server emoji; ids in notes/ll_group_emojis.json,
+# PNGs in notes/ll_group_emoji_png/. One known group -> its emoji; several or
+# none (all-star / "Love Live! Series" / "Multiple") -> the Love Live! one.
+LL_GROUP_EMOJI_PATH = os.path.join(BACKUP_DIR, "..", "notes", "ll_group_emojis.json")
+_LL_GROUP_ALIASES = {
+    "muse": ["μ's", "µ's", "muse", "mu's", "school idol project", "printemps", "lily white", "bibi"],
+    "aqours": ["aqours", "sunshine", "guilty kiss", "cyaron", "azalea", "saint snow", "yohane"],
+    "niji": ["nijigasaki", "nijigaku", "niji", "qu4rtz", "diverdiva", "a・zu・na", "azuna", "r3birth", "虹ヶ咲"],
+    "liella": ["liella", "superstar", "catchu", "kaleidoscore", "5yncri5e", "sunny passion"],
+    "hasu": ["hasunosora", "hasu", "cerise", "dollchestra", "mira-cra", "miracra", "edel note", "蓮ノ空"],
+    "ikizu": ["ikizurai", "ikizu", "bluebird", "いきづらい", "イキヅライブ"],
+}
+
+
+def _ll_group_emoji(group: str) -> str:
+    try:
+        with open(LL_GROUP_EMOJI_PATH) as f:
+            ids = json.load(f)
+    except Exception:
+        return ""
+    g = (group or "").lower()
+    hits = {key for key, words in _LL_GROUP_ALIASES.items() if any(w in g for w in words)}
+    key = hits.pop() if len(hits) == 1 else "lovelive"
+    eid = ids.get(key) or ids.get("lovelive")
+    return f"<:ll_{key if ids.get(key) else 'lovelive'}:{eid}> " if eid else ""
+
+
+def _ll_month(word: str):
+    w = word.lower()
+    return _LL_MONTHS.get(w) or _LL_MONTHS.get(w[:3])
+
+
+def _ll_parse_date(text: str):
+    """-> (date, 'HH:MM' or '') or None. Day-first for numeric d/m/y (the group
+    writes dates that way); a missing year means the next such date."""
+    s = text.strip()
+    s = re.sub(r"[()（）]", " ", s)
+    s = re.sub(r"^(mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?,?\s+", "", s, flags=re.I)
+    tm = ""
+    m = re.search(r"\b(\d{1,2}):(\d{2})\s*(am|pm)?\b", s, flags=re.I)
+    if m:
+        h, mi = int(m.group(1)), int(m.group(2))
+        if m.group(3):
+            h = h % 12 + (12 if m.group(3).lower() == "pm" else 0)
+        if h < 24 and mi < 60:
+            tm = f"{h:02d}:{mi:02d}"
+            s = (s[:m.start()] + s[m.end():]).strip()
+    s = re.sub(r"\b(jst|wib|utc[+-]?\d*|gmt[+-]?\d*)\b", "", s, flags=re.I).strip(" ,")
+    y = mo = d = None
+    if (m := re.search(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日?", s)):
+        y, mo, d = map(int, m.groups())
+    elif (m := re.search(r"\b(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\b", s)):
+        y, mo, d = map(int, m.groups())
+    elif (m := re.search(r"\b(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})\b", s)):
+        d, mo, y = map(int, m.groups())
+        if y < 100:
+            y += 2000
+    elif (m := re.search(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\.?,?\s*(\d{4})?\b", s)) and _ll_month(m.group(2)):
+        d, mo = int(m.group(1)), _ll_month(m.group(2)); y = int(m.group(3)) if m.group(3) else None
+    elif (m := re.search(r"\b([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s*(\d{4})?\b", s)) and _ll_month(m.group(1)):
+        mo, d = _ll_month(m.group(1)), int(m.group(2)); y = int(m.group(3)) if m.group(3) else None
+    if not (mo and d):
+        return None
+    today = datetime.now(LL_TZ).date()
+    try:
+        if y is None:
+            dt = datetime(today.year, mo, d).date()
+            if dt < today:
+                dt = datetime(today.year + 1, mo, d).date()
+        else:
+            dt = datetime(y, mo, d).date()
+    except ValueError:
+        return None
+    return dt, tm
+
+
+_LL_DATE_BITS = [
+    r"\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日?",
+    r"\b\d{4}[-/.]\d{1,2}[-/.]\d{1,2}\b",
+    r"\b\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}\b",
+    r"\b\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,9}\.?,?(?:\s*\d{4})?\b",
+    r"\b[A-Za-z]{3,9}\.?\s+\d{1,2}(?:st|nd|rd|th)?,?(?:\s*\d{4})?\b",
+]
+
+
+def _ll_day_label(segment: str) -> str:
+    """The part of one date segment that isn't the date itself, kept for the
+    board (user: "Day 1 and Day 2 is actually important")."""
+    t = segment
+    for pat in _LL_DATE_BITS:
+        m = re.search(pat, t)
+        named = pat.startswith((r"\b\d{1,2}(?:st", r"\b[A-Za-z]"))   # needs a real month word
+        if m and (not named or any(_ll_month(w) for w in re.findall(r"[A-Za-z]{3,9}", m.group(0)))):
+            t = t[:m.start()] + " " + t[m.end():]
+            break
+    t = re.sub(r"\b\d{1,2}:\d{2}\s*(am|pm)?\b", " ", t, flags=re.I)
+    t = re.sub(r"\(?\b(mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?\)?", " ", t, flags=re.I)
+    t = re.sub(r"\b(jst|wib|utc[+-]?\d*|gmt[+-]?\d*)\b", " ", t, flags=re.I)
+    t = re.sub(r"[()（）]", " ", t)
+    return re.sub(r"\s+", " ", t).strip(" ,;-")
+
+
+def _ll_parse_message(content: str):
+    """-> (entries, problems). Fields may come in any order (the format is
+    Name / Date / Type/Location / Group); a new entry starts when a field
+    repeats. Messages with fewer than 2 known keys aren't attempts at all."""
+    blocks, cur = [], {}
+    found_keys = 0
+    for raw in (content or "").splitlines():
+        line = raw.strip().strip("*_`>").strip()
+        m = re.match(r"^([A-Za-z /]+?)\s*[:：]\s*(.*)$", line)
+        if not m:
+            continue
+        key = _LL_KEYS.get(re.sub(r"\s+", " ", m.group(1).strip().lower()))
+        if not key:
+            continue
+        found_keys += 1
+        val = m.group(2).strip().strip("*_`").strip()
+        if key in cur:
+            blocks.append(cur); cur = {}
+        cur[key] = val
+    if cur:
+        blocks.append(cur)
+    if found_keys < 2:
+        return [], []
+    entries, problems = [], []
+    for i, b in enumerate(blocks, 1):
+        tag = f"Entry {i}: " if len(blocks) > 1 else ""
+        missing = [k for k in ("name", "date", "group") if not b.get(k) or b.get(k) == "---"]
+        if missing:
+            problems.append(tag + "missing " + ", ".join({"group": "Group", "name": "Name", "date": "Date"}[k] for k in missing))
+            continue
+        # A Date field may list several days ("Nov 28, 2026 (Sat) Day 1 - Nov 29,
+        # 2026 (Sun) Day 2"): every date in it counts, the row spans first..last
+        dates = []
+        for seg in re.split(r"\s+[-–—~〜]\s+|\s+to\s+|\s*;\s*|\s*/\s*(?=[A-Za-z]{3}|\d{1,2}\s)", b["date"]):
+            got = _ll_parse_date(seg)
+            if got:
+                dates.append((got[0], got[1], _ll_day_label(seg)))
+        dates.sort(key=lambda x: (x[0], x[1] or "99:99"))
+        parsed = dates[0][:2] if dates else None
+        if not parsed:
+            problems.append(tag + f"I can't read the date \"{b['date']}\" (try 2026-11-28 or 28 Nov 2026)")
+            continue
+        where = b.get("where", "")
+        entries.append({"group": b["group"], "name": b["name"], "date": parsed[0], "time": parsed[1],
+                        "end": max(d for d, _, _ in dates), "days": dates,
+                        "where": "" if where == "---" else where})
+    return entries, problems
+
+
+async def _ll_collect_entries(channel) -> list[dict]:
+    out = []
+    async for msg in channel.history(limit=2000, oldest_first=True):
+        if msg.author.bot:
+            continue
+        entries, _ = _ll_parse_message(msg.content)
+        for e in entries:
+            e["msg_id"] = msg.id
+            out.append(e)
+    return out
+
+
+def _ll_render(entries: list[dict]) -> list[str]:
+    """The user's layout (2026-11-22, final): PLAIN message text, no embed, no
+    code block, no table. One line per event in the user's field order
+    Name | Date | Type/Location | Group, sorted by date, with ONE divider line
+    (2026-11-22 later: each event a bullet, bold name, each field on its own
+    line inside the bullet)
+    for today (blank line above and below) between past and current/future.
+    Returns one or more message bodies (Discord caps a message at 2000 chars)."""
+    now = datetime.now(LL_TZ)
+    today = now.date()
+    esc = discord.utils.escape_markdown
+    divider = f"-------------today, {today.strftime('%a %d %b %Y')}---------------"
+    entries = sorted(entries, key=lambda e: (e["date"], e["time"] or "99:99", e["msg_id"]))
+
+    def line(e):
+        # one line per day: "Sat, 28 Nov 2026 [18:00] [Day 1]" (user: day name +
+        # dd mon yyyy, and the Day 1 / Day 2 labels must stay)
+        days = e.get("days") or [(e["date"], e["time"], "")]
+        # Discord folds plain-indented lines into the bullet ("a b c" on one
+        # line), so each field line starts with a zero-width space: it's no
+        # longer a list continuation, but the spaces after it still indent it
+        ind = "\u200b     "
+        day_lines = [ind + d.strftime('%a, %d %b %Y') + (f" {t}" if t else "") + (f" {esc(lbl)}" if lbl else "")
+                     for d, t, lbl in days]
+        # bullet + bold title, then each field on its own line inside the
+        # same bullet (indented continuation lines = "shift+enter" in Discord)
+        return "\n".join([f"- **{esc(e['name'])}**", *day_lines, ind + esc(e['where'] or '-'),
+                          ind + _ll_group_emoji(e['group']) + esc(e['group'])])
+
+    # Month headings ("## NOVEMBER") and a year heading ("# 2027") whenever the
+    # year changes from the current one (user's layout, 2026-11-23). The today
+    # divider sits inside the current month between passed and current/future
+    # events; an event still running today (started earlier, ends later)
+    # counts as current, so it goes below the divider.
+    def sort_key(e):
+        end = e.get("end") or e["date"]
+        if end < today:
+            return (e["date"], 0, e["time"] or "99:99", e["msg_id"])
+        return (max(e["date"], today), 2, e["time"] or "99:99", e["msg_id"])
+
+    items = [(sort_key(e), e) for e in entries] + [((today, 1, "", 0), None)]   # None = the divider
+    # Build in date order first (year heading, month heading, events), then
+    # REVERSE the whole thing (user, 2026-11-23): Discord opens a long message
+    # at its bottom, so the farthest future is on top and today is at the
+    # bottom, and every heading ends up BELOW its block - reading upward from
+    # today you meet "2026", "NOVEMBER", then the events, like a calendar
+    # read backwards. Year headings for every year once more than one year is
+    # on the board.
+    items.sort(key=lambda x: x[0])
+    years = {k[0].year for k, _ in items}
+    blocks, cur_year, cur_month = [], (today.year if len(years) == 1 else None), None
+    for key, e in items:
+        when = key[0]
+        if (when.year, when.month) != cur_month:
+            if when.year != cur_year:
+                blocks.append(("year", f"# {when.year}"))
+                cur_year = when.year
+            blocks.append(("month", f"## {when.strftime('%B').upper()}"))
+            cur_month = (when.year, when.month)
+        blocks.append(("div", divider) if e is None else ("event", line(e)))
+    lines, gap = [], False
+    for kind, text in reversed(blocks):
+        if kind in ("month", "year"):
+            lines.append(text)
+            gap = True                       # blank line before the next block above-to-below
+        elif kind == "div":
+            lines += ["", text, ""]
+            gap = False
+        else:
+            if gap:
+                lines.append("")
+                gap = False
+            lines.append(text)
+    while lines and lines[0] == "":
+        lines.pop(0)
+    if not entries:
+        lines += ["", f"No events yet. Post one in <#{LL_SUBMIT_CHANNEL_ID}> like this:",
+                  "Name: ---", "Date: ---", "Type/Location: ---", "Group: ---"]
+    msgs, cur = [], ""
+    for l in lines:
+        if len(cur) + len(l) + 1 > 1990:
+            msgs.append(cur.rstrip("\n") or "\u200b"); cur = ""
+        cur += l + "\n"
+    msgs.append(cur.rstrip("\n") or "\u200b")
+    return msgs
+
+
+def _ll_state_load() -> dict:
+    try:
+        with open(LL_BOARD_STATE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _ll_state_save(state: dict):
+    os.makedirs(os.path.dirname(LL_BOARD_STATE), exist_ok=True)
+    with open(LL_BOARD_STATE, "w") as f:
+        json.dump(state, f)
+
+
+async def _ll_refresh_board():
+    async with _ll_board_lock:
+        submit = bot.get_channel(LL_SUBMIT_CHANNEL_ID)
+        board = bot.get_channel(LL_BOARD_CHANNEL_ID)
+        if submit is None or board is None:
+            return
+        try:
+            entries = await _ll_collect_entries(submit)
+            bodies = _ll_render(entries)
+            state = _ll_state_load()
+            ids = state.get("message_ids") or ([state["message_id"]] if state.get("message_id") else [])
+            msgs = []
+            for mid in ids:
+                try:
+                    msgs.append(await board.fetch_message(mid))
+                except discord.NotFound:
+                    pass
+            # more board messages than needed: drop the extras (newest last)
+            while len(msgs) > len(bodies):
+                extra = msgs.pop()
+                try:
+                    await extra.delete()
+                except Exception:
+                    pass
+            for i, body in enumerate(bodies):
+                if i < len(msgs):
+                    await msgs[i].edit(content=body, embeds=[])
+                else:
+                    msgs.append(await board.send(body))
+            _ll_state_save({"message_ids": [m.id for m in msgs]})
+        except Exception as e:
+            print(f"[ll_watch] refresh failed: {e}")
+
+
+async def _ll_handle_submission(message: discord.Message):
+    entries, problems = _ll_parse_message(message.content)
+    if not entries and not problems:
+        return  # ordinary chat, not a submission
+    try:
+        if problems:
+            await message.add_reaction("❌")
+            await message.reply("Couldn't add that: " + "; ".join(problems) +
+                                ". Edit your message and I'll pick it up.",
+                                mention_author=False, delete_after=60)
+        if entries:
+            await message.add_reaction("✅")
+    except Exception as e:
+        print(f"[ll_watch] react failed: {e}")
+    await _ll_refresh_board()
+
+
+@tasks.loop(time=dtime(hour=17, minute=0, second=30, tzinfo=timezone.utc))  # 00:00:30 UTC+7
+async def ll_board_daily():
+    await _ll_refresh_board()
+
+
+@ll_board_daily.before_loop
+async def _ll_board_daily_wait():
+    await bot.wait_until_ready()
+
+
+# --- ramen.events Love Live! event sheet watcher ------------------------------
+# (user, 2026-11-23) Every day at 07:00 WIB (UTC+7) Chii-sama re-reads the public
+# "Love Live! Event Info Index" sheet (the same one /llevents is built from) and,
+# if it gained rows since the last check, posts them in #general mentioning every
+# (non-bot) role. Snapshot of row keys in notes/ll_sheet_snapshot.json; the very
+# first run only records the sheet, so nothing old gets announced. A missed day
+# (bot offline at 07:00) is caught up by the next run, since it diffs against
+# the snapshot, not the calendar.
+LL_SHEET_CSV = ("https://docs.google.com/spreadsheets/d/e/2PACX-1vQHeBJDlTfg5HbIoIef9OYwJdN_BLdmLJWzJ9D2BOwUf"
+                "AdPrKc6ICfobUylCosSVd27Nu9PeCoqUbSW/pub?output=csv&gid=")
+LL_SHEET_TABS = {"main": "0", "suspended": "1254002658"}
+LL_SHEET_SNAPSHOT = os.path.join(BACKUP_DIR, "..", "notes", "ll_sheet_snapshot.json")
+LL_SHEET_ANNOUNCE_CHANNEL_ID = 1564710551421198487   # #general, Egao no Tensai Team
+LL_SITE_URL = "https://mustard-monument-stamp.ngrok-free.dev/llevents/"
+
+
+def _ll_sheet_rows() -> list[dict]:
+    import csv, io
+    rows = []
+    for tab, gid in LL_SHEET_TABS.items():
+        req = urllib.request.Request(LL_SHEET_CSV + gid, headers={"User-Agent": "chiisama-sheet-watch/1.0"})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            text = resp.read().decode("utf-8")
+        for r in csv.DictReader(io.StringIO(text)):
+            ev = " ".join((r.get("Event (only includes those with pages on ramen.events)") or "").split())
+            d = (r.get("Date") or "").strip()
+            if not ev or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d):
+                continue
+            row = {"tab": tab, "franchise": (r.get("Franchise") or "").strip(), "date": d, "event": ev,
+                   "session": " ".join((r.get("Session") or "").split()),
+                   "venue": " ".join((r.get("Venue") or "").split()),
+                   "location": " ".join((r.get("Location") or "").split()),
+                   "online": (r.get("Online Option?") or "").strip()}
+            row["key"] = "|".join([tab, d, ev, row["session"], row["venue"]])
+            rows.append(row)
+    return rows
+
+
+def _ll_sheet_format(new_rows: list[dict]) -> list[str]:
+    """New rows grouped by event, in date order; returns message bodies ≤2000 chars."""
+    esc = discord.utils.escape_markdown
+    by_event: dict[str, list[dict]] = {}
+    for r in sorted(new_rows, key=lambda r: (r["date"], r["event"], r["session"])):
+        by_event.setdefault(r["event"], []).append(r)
+    blocks = []
+    for ev, rs in by_event.items():
+        first = rs[0]
+        lines = [f"- **{esc(ev)}**" + (" (suspended/cancelled list)" if first["tab"] == "suspended" else "")]
+        for r in rs:
+            day = datetime.strptime(r["date"], "%Y-%m-%d").strftime("%a, %d %b %Y")
+            bits = [day + (f" {esc(r['session'])}" if r["session"] else "")]
+            where = ", ".join(x for x in (r["venue"], r["location"]) if x)
+            if where:
+                bits.append(esc(where))
+            if r["online"]:
+                bits.append(f"online: {esc(r['online'])}")
+            lines.append("​     " + " · ".join(bits))
+        lines.append("​     " + _ll_group_emoji(first["franchise"]) + esc(first["franchise"] or "?"))
+        blocks.append("\n".join(lines))
+    head = f"**New on the Love Live! event sheet** ({len(new_rows)} new row{'s' if len(new_rows) != 1 else ''}) · <{LL_SITE_URL}>"
+    msgs, cur = [], head
+    for b in blocks:
+        if len(cur) + len(b) + 2 > 1900:
+            msgs.append(cur); cur = ""
+        cur += ("\n\n" if cur else "") + b
+    msgs.append(cur)
+    return msgs
+
+
+async def _ll_sheet_check(announce: bool = True):
+    try:
+        rows = await asyncio.get_event_loop().run_in_executor(None, _ll_sheet_rows)
+    except Exception as e:
+        print(f"[ll_sheet] fetch failed: {e}")
+        return
+    if not rows:
+        print("[ll_sheet] sheet came back empty, not touching the snapshot")
+        return
+    try:
+        with open(LL_SHEET_SNAPSHOT) as f:
+            known = set(json.load(f)["keys"])
+    except Exception:
+        known = None
+    keys = [r["key"] for r in rows]
+    os.makedirs(os.path.dirname(LL_SHEET_SNAPSHOT), exist_ok=True)
+    if known is None:
+        with open(LL_SHEET_SNAPSHOT, "w") as f:
+            json.dump({"keys": keys, "updated": datetime.now(timezone.utc).isoformat()}, f)
+        print(f"[ll_sheet] first run: recorded {len(keys)} rows, nothing announced")
+        return
+    new_rows = [r for r in rows if r["key"] not in known]
+    if new_rows and announce:
+        channel = bot.get_channel(LL_SHEET_ANNOUNCE_CHANNEL_ID)
+        if channel is None:
+            return
+        roles = [r for r in channel.guild.roles if not r.is_default() and not r.managed]
+        pings = " ".join(r.mention for r in sorted(roles, key=lambda r: -r.position))
+        try:
+            bodies = _ll_sheet_format(new_rows)
+            for i, body in enumerate(bodies):
+                content = (pings + "\n" + body) if i == 0 and pings else body
+                await channel.send(content, allowed_mentions=discord.AllowedMentions(roles=True, everyone=False, users=False))
+        except Exception as e:
+            print(f"[ll_sheet] announce failed: {e}")
+            return   # keep the old snapshot so the next run retries
+    # remember everything currently on the sheet (keeps old keys too, so a row
+    # that is removed and later re-added isn't announced twice)
+    with open(LL_SHEET_SNAPSHOT, "w") as f:
+        json.dump({"keys": sorted(known | set(keys)), "updated": datetime.now(timezone.utc).isoformat()}, f)
+    print(f"[ll_sheet] {len(new_rows)} new row(s)")
+
+
+@tasks.loop(time=dtime(hour=0, minute=0, second=0, tzinfo=timezone.utc))   # 07:00 WIB
+async def ll_sheet_daily():
+    await _ll_sheet_check(announce=True)
+
+
+@ll_sheet_daily.before_loop
+async def _ll_sheet_daily_wait():
     await bot.wait_until_ready()
 
 
@@ -3560,6 +4038,34 @@ async def on_raw_message_edit(payload: discord.RawMessageUpdateEvent):
     msg = payload.message
     if msg is not None and msg.author.id == MATCHBOX_BOT_ID:
         await _post_matchbox_lyrics(msg)
+    elif payload.channel_id == LL_SUBMIT_CHANNEL_ID and msg is not None and not msg.author.bot:
+        # an edited submission: fix its ✅/❌ and rebuild the board
+        entries, problems = _ll_parse_message(msg.content)
+        try:
+            for r in ("✅", "❌"):
+                await msg.remove_reaction(r, bot.user)
+            if entries:
+                await msg.add_reaction("✅")
+            elif problems:
+                await msg.add_reaction("❌")
+        except Exception:
+            pass
+        await _ll_refresh_board()
+    elif payload.channel_id == LL_SUBMIT_CHANNEL_ID:
+        await _ll_refresh_board()   # edit arrived without full message data: still rebuild
+
+
+@bot.event
+async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent):
+    if payload.channel_id == LL_SUBMIT_CHANNEL_ID:
+        await _ll_refresh_board()
+
+
+@bot.event
+async def on_raw_bulk_message_delete(payload: discord.RawBulkMessageDeleteEvent):
+    # several submissions removed at once (e.g. an admin purge)
+    if payload.channel_id == LL_SUBMIT_CHANNEL_ID:
+        await _ll_refresh_board()
 
 
 @bot.event
@@ -3572,6 +4078,10 @@ async def on_message(message: discord.Message):
 
     backup_capture(message)
     asyncio.create_task(_collect_emojis_from_message(message))
+
+    if message.channel.id == LL_SUBMIT_CHANNEL_ID:
+        await _ll_handle_submission(message)
+        return
 
     beyond_match = BEYOND_PATTERN.match(message.content)
     if beyond_match:
