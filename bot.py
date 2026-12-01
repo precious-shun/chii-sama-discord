@@ -501,7 +501,7 @@ _last_auto_gif: dict[int, float] = {}
 _gif_turn: dict[int, dict] = {}  # message id -> {"addressed", "actions"} for the current reply
 _GIF_QUIET_TOOLS = {  # read-only / chatty tools that don't count as a server action
     "send_reaction_gif", "web_search", "search_image", "gather_images", "read_link", "read_artifact", "show_avatar",
-    "search_server_history", "find_image_in_history", "get_lyrics", "list_lovelive_concerts", "search_lovelive_site",
+    "search_server_history", "find_image_in_history", "read_reactions", "get_lyrics", "list_lovelive_concerts", "search_lovelive_site",
     "search_emoji_site", "see", "resolve_member_mention", "list_images", "inspect_images",
     "compose_image", "generate_art", "post_image", "use_template", "save_knowledge",
 }
@@ -1140,6 +1140,25 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
                 "after": {"type": "string", "description": "Only on/after this date, YYYY-MM-DD."},
                 "before": {"type": "string", "description": "Only on/before this date, YYYY-MM-DD."},
                 "limit": {"type": "integer", "description": "How many results (default 8, max 25)."},
+            },
+        },
+    ),
+    FunctionDeclaration(
+        name="read_reactions",
+        description=(
+            "See the emoji reactions people put on recent messages in this "
+            "channel (e.g. 'react on the bad ones', polls, votes, 'I flagged "
+            "them'). Lists each reacted message with its id, author, a text "
+            "snippet and its attachment file names (your posted shelf pictures "
+            "are named like img305.png, so a reaction maps straight to a shelf "
+            "id), then every emoji with who reacted."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "description": "How many recent messages to look through (default 40, max 100)."},
+                "only_mine": {"type": "boolean", "description": "Only your own messages (default false)."},
+                "message_ids": {"type": "array", "items": {"type": "string"}, "description": "Specific message ids or jump links instead of the recent ones."},
             },
         },
     ),
@@ -1979,18 +1998,26 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
             "thumbnails, cards, wallpapers, memes, icons, crops/zooms, anything visual "
             "people ask her to design or edit. Typical chain: search_image (one or more "
             "queries) or the user's own pictures -> inspect_images -> compose_image; "
-            "to change a result, inspect_images on its id to get the spec, edit, render "
-            "again. The result goes on the shelf (so set_server_icon etc. can use its id). "
+            "to change a result, compose_image from_id=<its id> (plus edit/resize), or "
+            "inspect_images on its id to read the spec, edit, render again. To make the same "
+            "design in another size/format (Twitter header -> YouTube banner, phone "
+            "wallpaper...), use from_id + resize; it re-lays-out everything for you. The result goes on the shelf (so set_server_icon etc. can use its id). "
             + studio.SPEC_HELP
         ),
         parameters={
             "type": "object",
             "properties": {
-                "spec": {"type": "string", "description": "The layer spec as a JSON string."},
+                "spec": {"type": "string", "description": "The layer spec as a JSON string. Leave out when using from_id."},
+                "from_id": {"type": "string", "description": "Start from the saved spec of a picture you made earlier (shelf id, e.g. img360), so you don't have to copy a long spec. Combine with resize and/or edit (JSON object merged on top, e.g. {\"background\": \"#fff\"})."},
+                "edit": {"type": "string", "description": "With from_id: JSON object whose keys replace the spec's top-level keys."},
+                "resize": {"type": "string", "description": "Rebuild the design for another canvas size, keeping its layout: a preset name (youtube_banner, twitter_header, discord_banner, ...) or \"[w,h]\"."},
+                "resize_mode": {"type": "string", "description": "With resize: 'spread' (default; elements keep their relative spots across the new canvas, each scaled evenly, never stretched) or 'fit' (whole design scaled evenly and centred, e.g. inside YouTube's middle safe strip; full-canvas backgrounds still fill)."},
+                "scale": {"type": "number", "description": "With resize: optional size factor for the elements, to make them bigger/smaller than the automatic choice."},
+
                 "post": {"type": "boolean", "description": "Post the picture in the channel (default true). false = keep on the shelf only, for an intermediate step."},
                 "note": {"type": "string", "description": "Short label for the shelf, e.g. 'Kaho twitter header v2'."},
             },
-            "required": ["spec"],
+            "required": [],
         },
     ),
     FunctionDeclaration(
@@ -2013,6 +2040,9 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
                 "images": {"type": "array", "items": {"type": "string"}, "description": "Shelf ids (img3, img7, ...) in slot order, biggest frames first."},
                 "options": {"type": "string", "description": "Optional JSON object overriding template options, e.g. {\"sun\": \"#F7A8B8\", \"title1\": \"Egao no\"}. Add \"face_zoom\": 2.5 to crop every photo tight on the character's face (2 = head, 3-4 = upper body; photos with no detected face keep the normal crop, so prefer solo shots)."},
                 "post": {"type": "boolean", "description": "Post the finished image (default true)."},
+                "resize": {"type": "string", "description": "Rebuild the design for another canvas size, keeping its layout: a preset name (youtube_banner, twitter_header, discord_banner, ...) or \"[w,h]\"."},
+                "resize_mode": {"type": "string", "description": "With resize: 'spread' (default; elements keep their relative spots across the new canvas, each scaled evenly, never stretched) or 'fit' (whole design scaled evenly and centred, e.g. inside YouTube's middle safe strip; full-canvas backgrounds still fill)."},
+                "scale": {"type": "number", "description": "With resize: optional size factor for the elements, to make them bigger/smaller than the automatic choice."},
             },
             "required": ["name"],
         },
@@ -4237,6 +4267,18 @@ async def _studio_shelve_chat_images(message, reply_target_message):
     return got
 
 
+def _studio_resize(spec: dict, args: dict) -> dict:
+    size = args.get("resize")
+    if not size:
+        return spec
+    if isinstance(size, str) and size.strip().startswith("["):
+        size = json.loads(size)
+    elif not isinstance(size, str):
+        size = hermes_bridge._plain(size)
+    mode = "fit" if str(args.get("resize_mode", "")).lower().startswith("fit") else "spread"
+    return studio.relayout(spec, size, mode, args.get("scale") or None)
+
+
 async def _studio_tool(fn_call, message, reply_target_message) -> str:
     loop = asyncio.get_event_loop()
     args = dict(fn_call.args)
@@ -4276,6 +4318,7 @@ async def _studio_tool(fn_call, message, reply_target_message) -> str:
                 return f"options isn't valid JSON ({e})."
             try:
                 spec = studio.fill_template(name, images, opts if isinstance(opts, dict) else {})
+                spec = _studio_resize(spec, args)
             except ValueError as e:
                 return str(e)
             data, ext, warn = await loop.run_in_executor(None, lambda: studio.compose(ch, spec))
@@ -4298,12 +4341,28 @@ async def _studio_tool(fn_call, message, reply_target_message) -> str:
             return f"Generated {sid} via {backend}" + (" and posted it." if args.get("post", True) else " (on the shelf, not posted).")
         if fn_call.name == "compose_image":
             raw = args.get("spec", "")
+            base = str(args.get("from_id") or "").strip()
             try:
-                spec = json.loads(raw) if isinstance(raw, str) else hermes_bridge._plain(raw)
+                if base and not raw:
+                    saved = studio.get_spec(ch, base)
+                    if not saved:
+                        return f"{base} has no saved spec (only pictures you rendered have one)."
+                    spec = json.loads(saved)
+                    ed = args.get("edit") or ""
+                    ed = json.loads(ed) if isinstance(ed, str) and ed.strip() else (hermes_bridge._plain(ed) if ed else {})
+                    if isinstance(ed, dict):
+                        spec.update(ed)
+                else:
+                    spec = json.loads(raw) if isinstance(raw, str) else hermes_bridge._plain(raw)
             except json.JSONDecodeError as e:
-                return f"The spec isn't valid JSON ({e}). Fix it and try again."
+                return (f"{base}'s saved spec is cut off (made before full specs were kept); re-render it first." if base and not raw
+                        else f"The spec isn't valid JSON ({e}). Fix it and try again.")
             if not isinstance(spec, dict):
                 return "The spec must be a JSON object with size/background/layers."
+            try:
+                spec = _studio_resize(spec, args)
+            except ValueError as e:
+                return str(e)
             data, ext, warn = await loop.run_in_executor(None, lambda: studio.compose(ch, spec))
             sid = studio.add(ch, data=data, ext=ext, source="composed",
                              note=str(args.get("note") or "composition")[:150],
@@ -4319,6 +4378,45 @@ async def _studio_tool(fn_call, message, reply_target_message) -> str:
     except Exception as e:
         return f"Studio error: {type(e).__name__}: {e}"
     return "Unknown studio action."
+
+
+async def _read_reactions(message, args) -> str:
+    ch = message.channel
+    msgs = []
+    ids = [str(i).rstrip("/").split("/")[-1] for i in (args.get("message_ids") or []) if str(i).strip()]
+    if ids:
+        for i in ids[:30]:
+            try:
+                msgs.append(await ch.fetch_message(int(i)))
+            except Exception:
+                pass
+    else:
+        limit = max(1, min(100, int(args.get("limit") or 40)))
+        async for m in ch.history(limit=limit, before=message):
+            msgs.append(m)
+        msgs.reverse()
+    if args.get("only_mine"):
+        msgs = [m for m in msgs if m.author.id == bot.user.id]
+    lines = []
+    for m in msgs:
+        if not m.reactions:
+            continue
+        files = ", ".join(a.filename for a in m.attachments)
+        head = f"- {m.id} by {m.author.display_name}" + (f" [{files}]" if files else "")
+        if m.content:
+            head += f": {m.content[:80]!r}"
+        lines.append(head)
+        for r in m.reactions:
+            who = []
+            try:
+                async for u in r.users(limit=20):
+                    who.append(u.display_name if hasattr(u, "display_name") else u.name)
+            except Exception:
+                pass
+            lines.append(f"    {r.emoji} x{r.count}" + (f": {', '.join(who)}" if who else ""))
+    if not lines:
+        return f"No reactions on the {len(msgs)} message(s) I checked."
+    return f"Reactions on {len(msgs)} checked message(s):\n" + "\n".join(lines)[:3800]
 
 
 async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) -> str:
@@ -4392,6 +4490,8 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
                                   + "\n".join(lines))
             else:
                 result_message = f"No matching messages found in the backed-up history{who}."
+    elif fn_call.name == "read_reactions":
+        result_message = await _read_reactions(message, dict(fn_call.args))
     elif fn_call.name == "find_image_in_history":
         args = dict(fn_call.args)
         result_message = await _find_image_in_history(

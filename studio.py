@@ -41,6 +41,7 @@ MAX_SIDE = 4096
 MAX_LAYERS = 40
 MAX_BYTES = 7_500_000  # stay under Discord's upload limit
 SHELF_KEEP = 250
+LOAD_MAX_SIDE = 2400
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36"}
 
 _lock = threading.Lock()
@@ -101,7 +102,7 @@ def add(channel_id, *, url: str = "", data: bytes = b"", ext: str = "png",
             with open(os.path.join(STORE, str(channel_id), item["file"]), "wb") as f:
                 f.write(data)
         if spec:
-            item["spec"] = spec[:6000]
+            item["spec"] = spec[:80000]
         shelf["items"][sid] = item
         _save(channel_id, shelf)
         return sid
@@ -170,7 +171,11 @@ def open_image(channel_id, ref: str) -> Image.Image:
     im = ImageOps.exif_transpose(im)
     if im.mode not in ("RGB", "RGBA"):
         im = im.convert("RGBA")
-    if len(_cache) > 40:
+    orig = im.size
+    if max(orig) > LOAD_MAX_SIDE:  # huge card art: shrink once so renders and the cache stay small
+        im.thumbnail((LOAD_MAX_SIDE, LOAD_MAX_SIDE), Image.LANCZOS)
+    im.info["orig_size"] = orig
+    if len(_cache) > 12:
         _cache.clear()
     _cache[key] = im
     return im.copy()
@@ -216,9 +221,11 @@ def inspect(channel_id, refs: list[str]) -> str:
     def one(ref):
         try:
             im = open_image(channel_id, ref)
-            fs = faces(im)
+            ow, oh = im.info.get("orig_size", im.size)
+            k = ow / im.width
+            fs = [tuple(round(v * k) for v in f) for f in faces(im)]
             fdesc = ", ".join(f"[{x},{y},{w},{h}]" for x, y, w, h in fs[:4]) or "none found"
-            return (f"{ref}: {im.width}x{im.height} ({'portrait' if im.height > im.width * 1.1 else 'landscape' if im.width > im.height * 1.1 else 'square'}"
+            return (f"{ref}: {ow}x{oh} ({'portrait' if oh > ow * 1.1 else 'landscape' if ow > oh * 1.1 else 'square'}"
                     f"{', transparent background' if im.mode == 'RGBA' and im.getextrema()[3][0] < 250 else ''}); faces: {fdesc}")
         except Exception as e:
             return f"{ref}: couldn't open ({e})"
@@ -645,6 +652,85 @@ def fill_template(name: str, images: list, options: dict | None = None) -> dict:
     return spec
 
 
+def _canvas_size(size):
+    if isinstance(size, str) and size in SIZES:
+        return SIZES[size]
+    if isinstance(size, (list, tuple)) and len(size) == 2:
+        return int(size[0]), int(size[1])
+    raise ValueError(f"size must be a preset ({', '.join(SIZES)}) or [w,h]")
+
+
+def relayout(spec: dict, size, mode: str = "spread", scale=None) -> dict:
+    """Rebuild a spec for another canvas size, keeping its design.
+    mode 'spread': every element keeps its relative position on the new canvas
+    (centres move with the canvas width/height) while its own size grows by
+    ONE factor, so nothing gets stretched; 'fit': the whole design is scaled
+    uniformly and centred (letterboxed). Layers covering the whole canvas
+    (backgrounds, sunbursts) always stretch to the new canvas.
+    scale overrides the element size factor."""
+    import copy
+    spec = copy.deepcopy(spec)
+    W, H = _canvas_size(spec.get("size", "square"))
+    W2, H2 = _canvas_size(size)
+    sx, sy = W2 / W, H2 / H
+    if mode == "fit":
+        k = float(scale) if scale else min(sx, sy)
+        ox, oy = (W2 - W * k) / 2, (H2 - H * k) / 2
+        pt = lambda x, y: (x * k + ox, y * k + oy)
+    else:
+        k = float(scale) if scale else math.sqrt(sx * sy) if max(sx, sy) / min(sx, sy) < 1.6 else min(sx, sy) * 1.15
+        pt = lambda x, y: (x * sx, y * sy)
+    px = lambda v, tot: _num(v, tot)
+
+    def sz(L, key, tot):
+        if key in L and not isinstance(L[key], bool):
+            try:
+                L[key] = round(px(L[key], tot) * k, 1)
+            except (TypeError, ValueError):
+                pass
+
+    for L in spec.get("layers") or []:
+        t = L.get("type")
+        if t == "text":
+            x, y = pt(px(L.get("x", "50%"), W), px(L.get("y", "50%"), H))
+            L["x"], L["y"] = round(x, 1), round(y, 1)
+            if "size" not in L:
+                L["size"] = H * 0.12
+            sz(L, "size", H)
+            sz(L, "max_width", W)
+            if isinstance(L.get("stroke"), dict):
+                sz(L["stroke"], "width", 1)
+            continue
+        if "box" not in L and t != "shape":
+            continue
+        x, y, w, h = _box(L.get("box"), W, H)
+        full = x <= W * 0.02 and y <= H * 0.02 and w >= W * 0.96 and h >= H * 0.96
+        if full:
+            nx, ny, nw, nh = 0, 0, W2, H2
+        else:
+            cx, cy = pt(x + w / 2, y + h / 2)
+            nw, nh = w * k, h * k
+            nx, ny = cx - nw / 2, cy - nh / 2
+        if t == "shape" and L.get("shape") == "rays":  # keep the burst centre on the same spot
+            ax, ay = x + px(L.get("cx", "50%"), w), y + px(L.get("cy", "50%"), h)
+            bx, by = pt(ax, ay)
+            L["cx"], L["cy"] = round(bx - nx, 1), round(by - ny, 1)
+        L["box"] = [round(nx, 1), round(ny, 1), round(nw, 1), round(nh, 1)]
+        for key in ("outline_width", "gap", "width", "soft"):
+            sz(L, key, min(W, H))
+        if "radius" in L and not str(L["radius"]).endswith("%"):
+            sz(L, "radius", min(W, H))
+        if t == "badge":
+            sz(L, "size", h)
+        if isinstance(L.get("border"), dict):
+            sz(L["border"], "width", 1)
+        if isinstance(L.get("polaroid"), dict):
+            for key in ("pad", "bottom"):
+                sz(L["polaroid"], key, 1)
+    spec["size"] = [W2, H2]
+    return spec
+
+
 def compose(channel_id, spec: dict) -> tuple[bytes, str, list[str]]:
     """Render a spec; returns (bytes, ext, warnings)."""
     warn: list[str] = []
@@ -705,6 +791,7 @@ SPEC_HELP = (
     "image extras: \"polaroid\":{\"pad\":12,\"bottom\":40} (white photo frame; box = outer frame), \"shadow\":0.25 (softer); "
     "{\"type\":\"badge\",\"shape\":\"circle|pill|rounded\",\"box\":[..],\"fill\":\"#hex\",\"outline\":\"#fff\",\"outline_width\":3,"
     "\"text\":\"HANA!\",\"font\":\"rounded\",\"size\":16,\"color\":\"#hex\",\"rotate\":10,\"shadow\":0.25} (tilted sticker with text). "
+    "Any spec can be rebuilt for another size (e.g. a Twitter header as a YouTube banner) with resize, no hand-editing. "
     "Tips: put a glow or pill shape behind text over busy art; sparkles/hearts as small accents; "
     "keep the main text inside the middle 70% (Twitter headers hide the bottom-left for the avatar)."
 )
