@@ -85,7 +85,7 @@ async def _on_interaction(interaction: discord.Interaction):
     if interaction.user.id != OWNER_ID:
         await interaction.response.send_message("Only Izumi-sama can decide on my upgrades.", ephemeral=True)
         return
-    if action not in _ACTIONS or not re.fullmatch(r"[0-9a-f-]{10,40}", jid) or not os.path.isdir(os.path.join(JOBS, jid)):
+    if action not in _ACTIONS or not re.fullmatch(r"[A-Za-z0-9-]{6,40}", jid) or not os.path.isdir(os.path.join(JOBS, jid)):
         await interaction.response.send_message("I don't know that upgrade.", ephemeral=True)
         return
     path = os.path.join(JOBS, jid, "decision.json")
