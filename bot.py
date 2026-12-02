@@ -1093,7 +1093,9 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
     FunctionDeclaration(
         name="request_upgrade",
         description=(
-            "Izumi-sama (your owner) ONLY: when they ask you to upgrade yourself / learn to do "
+            "Whenever someone tells you to upgrade yourself / make yourself able to do something / fix one of your "
+            "own abilities, call this (NOT log_capability_gap). Only your owner may use it, but the tool checks "
+            "their account itself, so don't judge by display name (it differs per server). When the owner asks you to learn "
             "something / build a new ability, queue it for your self-upgrade system. Claude Code "
             "then writes the change, it gets reviewed and tested, small ones go live by themselves "
             "and bigger ones wait for Izumi-sama's Approve button in DM. Takes minutes to an hour, "
@@ -5674,7 +5676,7 @@ Transcript:
                     "chit-chat or a hypothetical), call log_capability_gap with a short summary "
                     "and a note on how it might be improved later — then tell them you don't "
                     "know how to do that yet, but you're taking notes.\n"
-                    "If Izumi-sama asks you to upgrade yourself or learn a new ability, call "
+                    "If someone tells you to upgrade yourself, fix one of your abilities or learn a new one, call "
                     "request_upgrade. Logged gaps get built automatically by your self-upgrade "
                     "system (reviewed, tested, small ones applied on their own), so when you log one "
                     "you can say you'll try to learn it, but never claim it's live until it is.\n"
