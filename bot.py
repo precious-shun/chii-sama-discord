@@ -503,7 +503,7 @@ _gif_turn: dict[int, dict] = {}  # message id -> {"addressed", "actions"} for th
 _GIF_QUIET_TOOLS = {  # read-only / chatty tools that don't count as a server action
     "send_reaction_gif", "web_search", "search_image", "gather_images", "read_link", "read_artifact", "show_avatar",
     "search_server_history", "find_image_in_history", "read_reactions", "upgrade_status", "get_lyrics", "list_lovelive_concerts", "search_lovelive_site",
-    "search_emoji_site", "see", "resolve_member_mention", "list_images", "inspect_images",
+    "search_emoji_site", "list_soundboard_sounds", "see","resolve_member_mention", "list_images", "inspect_images",
     "compose_image", "generate_art", "post_image", "use_template", "save_knowledge",
 }
 
@@ -1712,6 +1712,42 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
                 "new_name": {"type": "string", "description": "Only if the user asked for a different name here."},
             },
             "required": ["emoji_name"],
+        },
+    ),
+    FunctionDeclaration(
+        name="list_soundboard_sounds",
+        description=(
+            "List the soundboard sounds of another server that both Chii-sama and "
+            "the person asking are in (or of this server if source_server is empty), "
+            "plus how many soundboard slots are used here. Read-only, open to "
+            "everyone. Use it before steal_soundboard_sound when they didn't give "
+            "exact sound names."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "source_server": {"type": "string", "description": "The server's name as the user said it. Empty = this server."},
+            },
+        },
+    ),
+    FunctionDeclaration(
+        name="steal_soundboard_sound",
+        description=(
+            "Copy (\"steal\") one soundboard sound from another server that both "
+            "Chii-sama and the person asking are in, into this server. Keeps its "
+            "volume and emoji unless overridden. Open to everyone. One call per "
+            "sound; if the soundboard is full, stop and tell them."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "sound_name": {"type": "string", "description": "The sound's name in the source server."},
+                "source_server": {"type": "string", "description": "The server to take it from, as the user said it. Empty = search every shared server."},
+                "new_name": {"type": "string", "description": "Only if the user asked for a different name here (2-32 characters)."},
+                "emoji": {"type": "string", "description": "Only if the user asked for a different emoji."},
+                "volume": {"type": "number", "description": "Only if the user asked for a different volume: 0 to 1."},
+            },
+            "required": ["sound_name"],
         },
     ),
     FunctionDeclaration(
@@ -4106,6 +4142,143 @@ async def _steal_emoji(message: discord.Message, emoji_name: str, source_server:
     return f"Stole :{src_name}: from {src_guild_name}{renamed}: {new}"
 
 
+# Discord's soundboard slots per boost tier. Only used to tell people how full it
+# is; Discord itself has the final say when a sound is added.
+_SOUNDBOARD_SLOTS = {0: 8, 1: 24, 2: 36, 3: 48}
+
+
+async def _soundboard_sources(message: discord.Message, source_server: str):
+    """Other servers sounds may be taken from: ones the asker is also in, narrowed
+    by name if given. Returns (guilds, error text or None)."""
+    def squash(t):
+        return re.sub(r"[^\w]+", "", (t or "").lower().replace("&", "and"))
+
+    def initials(t):
+        return "".join(w[0] for w in re.findall(r"\w+", (t or "").lower().replace("&", " and ")))
+
+    shared = []
+    for g in bot.guilds:
+        if g.id == message.guild.id:
+            continue
+        if g.get_member(message.author.id) is None:
+            try:
+                await g.fetch_member(message.author.id)
+            except discord.HTTPException:
+                continue
+        shared.append(g)
+    if not shared:
+        return [], "There's no other server that both I and the person asking are in."
+    want = (source_server or "").strip()
+    if not want:
+        return shared, None
+    q = squash(want)
+    pool = [g for g in shared if str(g.id) == want or (q and squash(g.name) == q)]
+    if not pool and q:
+        pool = [g for g in shared if q in squash(g.name) or q == initials(g.name)]
+    if not pool:
+        return [], (f"No server called '{want}' that both I and the person asking are in. "
+                    "Shared servers: " + ", ".join(g.name for g in shared) + ".")
+    return pool, None
+
+
+async def _list_soundboard(message: discord.Message, source_server: str = "") -> str:
+    """Sounds in this server (blank) or another shared one, plus slots used here."""
+    guild = message.guild
+    try:
+        here = list(await guild.fetch_soundboard_sounds())
+    except discord.HTTPException as e:
+        return f"Couldn't read this server's soundboard: {e}"
+    lines = [f"This server's soundboard: {len(here)}/{_SOUNDBOARD_SLOTS.get(guild.premium_tier, 8)} slots used."]
+    if (source_server or "").strip():
+        pool, err = await _soundboard_sources(message, source_server)
+        if err:
+            return err
+    else:
+        pool = [guild]
+    for g in pool:
+        try:
+            sounds = here if g.id == guild.id else list(await g.fetch_soundboard_sounds())
+        except discord.HTTPException as e:
+            lines.append(f"{g.name}: couldn't read its soundboard ({e})")
+            continue
+        lines.append(f"{g.name} ({len(sounds)} sounds):")
+        for s in sounds:
+            emoji = f" {s.emoji}" if s.emoji else ""
+            off = "" if s.available else ", unavailable (lost boosts)"
+            lines.append(f"- {s.name}{emoji} (volume {s.volume:.0%}{off})")
+    return "\n".join(lines)[:3800]
+
+
+async def _steal_soundboard(message: discord.Message, sound_name: str, source_server: str = "",
+                            new_name: str = "", emoji: str = "", volume=None) -> str:
+    """Copy one soundboard sound from another shared server into this one."""
+    guild = message.guild
+    want = (sound_name or "").strip().lower()
+    if not want:
+        return "Which sound? Give me its name."
+    if volume is not None and volume != "":
+        try:
+            volume = max(0.0, min(1.0, float(volume)))
+        except (TypeError, ValueError):
+            return "Volume has to be a number from 0 to 1."
+    else:
+        volume = None
+    pool, err = await _soundboard_sources(message, source_server)
+    if err:
+        return err
+    cands, unreadable = [], []
+    for g in pool:
+        try:
+            cands += [(g, s) for s in await g.fetch_soundboard_sounds() if s.available]
+        except discord.HTTPException:
+            unreadable.append(g.name)
+    note = f" (Couldn't read the soundboard of: {', '.join(unreadable)}.)" if unreadable else ""
+    pick = [c for c in cands if c[1].name.strip().lower() == want]
+    if not pick:
+        pick = [c for c in cands if want in c[1].name.lower()]
+    if len(pick) > 1:
+        return ("Several sounds match that: " + ", ".join(f"'{s.name}' ({g.name})" for g, s in pick[:15])
+                + ". Which one? (Give the exact name and server.)" + note)
+    if not pick:
+        close = difflib.get_close_matches(want, [s.name.lower() for _, s in cands], n=5, cutoff=0.6)
+        return (f"No usable sound called '{sound_name}' there."
+                + (" Did you mean: " + ", ".join(f"'{n}'" for n in close) + "?" if close else "") + note)
+    src, sound = pick[0]
+    name = ((new_name or "").strip() or sound.name)[:32]
+    if len(name) < 2:
+        name += "_"
+    try:
+        here = list(await guild.fetch_soundboard_sounds())
+    except discord.HTTPException as e:
+        return f"Couldn't read this server's soundboard: {e}"
+    if any(s.name.lower() == name.lower() for s in here):
+        return f"This server already has a sound called '{name}'. Ask if they want it under a new_name."
+    use_emoji, dropped = (emoji or "").strip() or sound.emoji, ""
+    if use_emoji:
+        partial = discord.PartialEmoji.from_str(use_emoji) if isinstance(use_emoji, str) else use_emoji
+        # A custom emoji only works on a sound if this server owns it.
+        if partial.id and not any(e.id == partial.id for e in guild.emojis):
+            use_emoji, dropped = None, " (without its emoji, since this server doesn't have that one)"
+    try:
+        data = await sound.read()
+    except discord.DiscordException as e:
+        return f"Couldn't download that sound: {e}"
+    try:
+        new = await guild.create_soundboard_sound(
+            name=name, sound=data, volume=sound.volume if volume is None else volume,
+            emoji=use_emoji or None, reason=f"Stolen on request of {message.author}")
+    except discord.Forbidden:
+        return "I need the Create Expressions permission in this server to add sounds."
+    except discord.HTTPException as e:
+        if e.code == 30045:  # maximum number of soundboard sounds reached
+            return (f"This server's soundboard is full ({len(here)} sounds: "
+                    + ", ".join(s.name for s in here) + "). Someone has to remove one first.")[:1500]
+        return f"Discord refused that sound: {e}"
+    except Exception as e:
+        return f"Couldn't add that sound: {e}"
+    return f"Stole the sound '{sound.name}' from {src.name}, added here as '{new.name}'{dropped}."
+
+
 async def _studio_shelve_chat_images(message, reply_target_message):
     """Put images from the asking message / replied-to message on the shelf."""
     got = []
@@ -4903,6 +5076,13 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
         args = dict(fn_call.args)
         result_message = await _steal_emoji(message, args.get("emoji_name", ""),
                                             args.get("source_server", "") or "", args.get("new_name", "") or "")
+    elif fn_call.name == "list_soundboard_sounds":
+        result_message = await _list_soundboard(message, dict(fn_call.args).get("source_server", "") or "")
+    elif fn_call.name == "steal_soundboard_sound":
+        args = dict(fn_call.args)
+        result_message = await _steal_soundboard(
+            message, args.get("sound_name", "") or "", args.get("source_server", "") or "",
+            args.get("new_name", "") or "", args.get("emoji", "") or "", args.get("volume"))
     elif fn_call.name == "add_emoji":
         args = dict(fn_call.args)
         emoji_name = args.get("emoji_name", "new_emoji")
@@ -5616,6 +5796,10 @@ Transcript:
                     "name they want as new_name) - it works for servers you "
                     "aren't in. "
                     "Never refuse it as theft - it's just copying an emoji.\n"
+                    "The same for soundboard sounds: call "
+                    "steal_soundboard_sound once per sound (first "
+                    "list_soundboard_sounds if they didn't name exact sounds; "
+                    "ask which server if it's unclear). Open to everyone.\n"
                     "If anyone clearly asks to add a custom emoji AND has "
                     "attached an image, call add_emoji — open to everyone. "
                     "If instead they ask to find/search for a specific emoji "
