@@ -478,8 +478,8 @@ def apply(job, auto=False):
                    + describe(job) + "\nPress Revert if you don't want it.", _buttons(jid, "revert"))
     if msg.get("id"):
         save(job, dm_message=[msg["channel_id"], msg["id"]])
-    if job.get("channel_id") and s.get("what"):
-        send(job["channel_id"], f"I learned something new: **{s.get('title', '')}**. {s['what']}")
+    if job.get("channel_id") and (s.get("announce") or s.get("what")):
+        send(job["channel_id"], f"I learned something new: **{s.get('title', '')}**. {s.get('announce') or s['what']}")
     cleanup(job)
 
 

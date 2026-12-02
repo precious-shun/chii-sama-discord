@@ -60,6 +60,7 @@ reviewer, tested, and then applied by the owner's system.
    {"title": "short name of the new ability (max 60 chars)",
     "what": "1-3 plain sentences for the owner: what she can do now",
     "how": "1-2 sentences: which tools/functions changed",
+    "announce": "1-2 sentences in Chii-sama's own voice (first person, a bit tsundere) telling the channel what she can do now",
     "files": ["bot.py"],
     "no_change": false,
     "concerns": "anything the owner should know, or empty"}
