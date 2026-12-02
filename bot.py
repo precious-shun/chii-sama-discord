@@ -1980,13 +1980,23 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
         description=(
             "Look at shelf images before laying them out: returns each one's pixel "
             "size, orientation, transparency, and the boxes [x,y,w,h] of any "
-            "anime/illustrated faces. For a composition made by compose_image it "
-            "also returns its spec, so you can tweak and re-render it."
+            "anime/illustrated faces. For a composition made by compose_image / "
+            "use_template it also returns its spec and its numbered picture frames, "
+            "so you can tweak and re-render it. With marks='red' (or blue/green/...) "
+            "it instead reads a SCREENSHOT someone marked up with coloured boxes, "
+            "circles or scribbles: it lines the screenshot up with one of your "
+            "designs and says which frame numbers each mark points at, plus a "
+            "preview id with those frames outlined. Use it whenever someone says "
+            "'change the boxed/circled ones' on a picture of your design; never guess."
         ),
         parameters={
             "type": "object",
-            "properties": {"ids": {"type": "array", "items": {"type": "string"}, "description": "Shelf ids like img3, or image URLs."}},
-            "required": ["ids"],
+            "properties": {
+                "ids": {"type": "array", "items": {"type": "string"}, "description": "Shelf ids like img3, or image URLs. With marks: the marked-up screenshot(s); empty = the attached/replied image."},
+                "marks": {"type": "string", "description": "Colour of the hand-drawn marks to read: red, orange, yellow, green, blue, purple or any."},
+                "design_id": {"type": "string", "description": "With marks: shelf id of the design the screenshot shows. Omit to auto-match your recent designs on this shelf."},
+            },
+            "required": [],
         },
     ),
     FunctionDeclaration(
@@ -2002,7 +2012,9 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
             "to change a result, compose_image from_id=<its id> (plus edit/resize), or "
             "inspect_images on its id to read the spec, edit, render again. To make the same "
             "design in another size/format (Twitter header -> YouTube banner, phone "
-            "wallpaper...), use from_id + resize; it re-lays-out everything for you. The result goes on the shelf (so set_server_icon etc. can use its id). "
+            "wallpaper...), use from_id + resize; it re-lays-out everything for you. "
+            "To change only some pictures of a design (keeping every other frame exactly), "
+            "use from_id + swap with the frame numbers from inspect_images. The result goes on the shelf (so set_server_icon etc. can use its id). "
             + studio.SPEC_HELP
         ),
         parameters={
@@ -2011,6 +2023,7 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
                 "spec": {"type": "string", "description": "The layer spec as a JSON string. Leave out when using from_id."},
                 "from_id": {"type": "string", "description": "Start from the saved spec of a picture you made earlier (shelf id, e.g. img360), so you don't have to copy a long spec. Combine with resize and/or edit (JSON object merged on top, e.g. {\"background\": \"#fff\"})."},
                 "edit": {"type": "string", "description": "With from_id: JSON object whose keys replace the spec's top-level keys."},
+                "swap": {"type": "string", "description": "With from_id: JSON object {frame number: new shelf id}, e.g. {\"14\": \"img52\", \"7.2\": \"img60\"} (frame numbers come from inspect_images). Only those pictures change."},
                 "resize": {"type": "string", "description": "Rebuild the design for another canvas size, keeping its layout: a preset name (youtube_banner, twitter_header, discord_banner, ...) or \"[w,h]\"."},
                 "resize_mode": {"type": "string", "description": "With resize: 'spread' (default; elements keep their relative spots across the new canvas, each scaled evenly, never stretched) or 'fit' (whole design scaled evenly and centred, e.g. inside YouTube's middle safe strip; full-canvas backgrounds still fill)."},
                 "scale": {"type": "number", "description": "With resize: optional size factor for the elements, to make them bigger/smaller than the automatic choice."},
@@ -4129,8 +4142,23 @@ async def _studio_tool(fn_call, message, reply_target_message) -> str:
             ids = [str(i) for i in (args.get("ids") or [])] or new
             if not ids:
                 return "No ids given and no images in this message."
+            color = str(args.get("marks") or "").strip().lower()
+            if color:
+                design = str(args.get("design_id") or "").strip()
+                outs = []
+                for i in ids[:3]:
+                    outs.append(await loop.run_in_executor(None, lambda i=i: studio.read_marks(ch, i, design, color)))
+                return "\n\n".join(outs)
             out = await loop.run_in_executor(None, lambda: studio.inspect(ch, ids))
             specs = [f"{i} spec: {studio.get_spec(ch, i)}" for i in ids if studio.get_spec(ch, i)]
+            for i in ids:
+                try:
+                    frs = studio.frames(json.loads(studio.get_spec(ch, i) or "{}"))
+                except (ValueError, TypeError, AttributeError):
+                    frs = []
+                if frs:
+                    specs.append(f"{i} picture frames (number: picture [x0,y0,x1,y1], later = on top): "
+                                 + "; ".join(f"{f['id']}: {f['src']} {[round(v) for v in f['box']]}" for f in frs))
             return out + ("\n" + "\n".join(specs) if specs else "")
         if fn_call.name == "post_image":
             sid = str(args.get("id", "")).strip()
@@ -4190,6 +4218,18 @@ async def _studio_tool(fn_call, message, reply_target_message) -> str:
                     ed = json.loads(ed) if isinstance(ed, str) and ed.strip() else (hermes_bridge._plain(ed) if ed else {})
                     if isinstance(ed, dict):
                         spec.update(ed)
+                    sw = args.get("swap") or ""
+                    try:
+                        sw = json.loads(sw) if isinstance(sw, str) and sw.strip() else (hermes_bridge._plain(sw) if sw else {})
+                    except json.JSONDecodeError as e:
+                        return f"swap isn't valid JSON ({e})."
+                    if sw:
+                        if not isinstance(sw, dict):
+                            return "swap must be a JSON object like {\"14\": \"img52\"}."
+                        try:
+                            spec = studio.swap_sources(spec, sw)
+                        except ValueError as e:
+                            return f"Couldn't swap: {e}"
                 else:
                     spec = json.loads(raw) if isinstance(raw, str) else hermes_bridge._plain(raw)
             except json.JSONDecodeError as e:
@@ -5467,6 +5507,11 @@ Transcript:
                     "already know it, call search_server_history with a short "
                     "search query. When relaying a result, copy any URL exactly "
                     "as given — never retype or guess at it.\n"
+                    "If someone posts a screenshot of one of your designs with boxes, circles "
+                    "or scribbles on it ('change the boxed ones'), call inspect_images with "
+                    "marks set to that colour to learn which frame numbers they marked, then "
+                    "compose_image from_id + swap for just those frames. Don't guess; if a mark "
+                    "is unsure, post_image the preview and ask.\n"
                     "If someone asks what a link is about, or to explain/"
                     "summarize/figure out the context of a post (including an "
                     "X/Twitter link), call read_link — it actually reads the "

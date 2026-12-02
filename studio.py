@@ -233,6 +233,251 @@ def inspect(channel_id, refs: list[str]) -> str:
         return "\n".join(ex.map(one, refs[:16]))
 
 
+# ---------------- marked-up screenshots of her designs ----------------
+
+MARK_COLORS = {  # hue ranges on PIL's 0-255 HSV scale
+    "red": [(0, 12), (238, 255)], "orange": [(13, 26)], "yellow": [(27, 48)],
+    "green": [(49, 120)], "blue": [(121, 190)], "purple": [(191, 237)], "any": [(0, 255)],
+}
+
+
+def _spec_wh(spec: dict) -> tuple[int, int]:
+    size = spec.get("size", "square")
+    W, H = SIZES[size] if isinstance(size, str) and size in SIZES else (int(size[0]), int(size[1])) if isinstance(size, (list, tuple)) else SIZES["square"]
+    return max(16, min(MAX_SIDE, W)), max(16, min(MAX_SIDE, H))
+
+
+def frames(spec: dict) -> list[dict]:
+    """Where every picture of a rendered spec landed, in draw order (later = on top).
+    id is the 1-based layer number ("5"), or layer.cell for collage grids ("7.2");
+    box = [x0, y0, x1, y1] canvas pixels, the axis-aligned outline incl. tilt/border."""
+    W, H = _spec_wh(spec)
+    out = []
+    for i, L in enumerate((spec.get("layers") or [])[:MAX_LAYERS], 1):
+        try:
+            if L.get("type") == "image":
+                cells = [(str(i), L.get("src", ""), _box(L.get("box"), W, H))]
+            elif L.get("type") == "grid":
+                cells = [(f"{i}.{k}", s, b) for k, (s, b) in enumerate(_grid_cells(L, W, H), 1)]
+            else:
+                continue
+        except (TypeError, ValueError, ZeroDivisionError):
+            continue
+        bw = int(L["border"].get("width", 6)) if isinstance(L.get("border"), dict) else 0
+        rot = math.radians(float(L.get("rotate", 0) or 0)) if L.get("type") == "image" else 0.0
+        for fid, src, (x, y, w, h) in cells:
+            cx, cy = x + w / 2, y + h / 2
+            w, h = w + 2 * bw, h + 2 * bw
+            rw = abs(w * math.cos(rot)) + abs(h * math.sin(rot))
+            rh = abs(w * math.sin(rot)) + abs(h * math.cos(rot))
+            out.append({"id": fid, "src": str(src),
+                        "box": [cx - rw / 2, cy - rh / 2, cx + rw / 2, cy + rh / 2]})
+    return out
+
+
+def swap_sources(spec: dict, swaps: dict) -> dict:
+    """Replace the pictures of some frames (ids from frames(): "5" or "7.2") with
+    other shelf ids, keeping everything else of the design exactly as it was."""
+    import copy
+    spec = copy.deepcopy(spec)
+    layers = spec.get("layers") or []
+    for fid, src in (swaps or {}).items():
+        part = str(fid).strip().lstrip("#").split(".")
+        try:
+            L = layers[int(part[0]) - 1]
+            if int(part[0]) < 1:
+                raise IndexError
+        except (ValueError, IndexError):
+            raise ValueError(f"frame {fid!r} doesn't exist (the design has {len(layers)} layers)")
+        if len(part) == 1 and L.get("type") == "image":
+            L["src"] = str(src)
+        elif len(part) == 2 and L.get("type") == "grid" and part[1].isdigit():
+            srcs = [s for s in (L.get("srcs") or []) if s]
+            k = int(part[1]) - 1
+            if not 0 <= k < len(srcs):
+                raise ValueError(f"frame {fid!r}: that collage has {len(srcs)} cells")
+            srcs[k] = str(src)
+            L["srcs"] = srcs
+        else:
+            raise ValueError(f"frame {fid!r} isn't a picture (layer {part[0]} is a {L.get('type')!r} layer)")
+    return spec
+
+
+def _color_mask(im: Image.Image, color: str):
+    import numpy as np
+    hsv = np.asarray(im.convert("RGB").convert("HSV"))
+    h = hsv[..., 0].astype(int)
+    m = np.zeros(h.shape, bool)
+    for lo, hi in MARK_COLORS.get(color, MARK_COLORS["red"]):
+        m |= (h >= lo) & (h <= hi)
+    return m & (hsv[..., 1] >= 110) & (hsv[..., 2] >= 90)
+
+
+def find_marks(im: Image.Image, color: str = "red", ignore=None) -> list[list[int]]:
+    """Boxes [x0, y0, x1, y1] of hand-drawn marks (rectangles, circles, scribbles,
+    arrows) in one strong colour. ignore: bool mask of pixels that aren't marks."""
+    import cv2
+    import numpy as np
+    m = _color_mask(im, color)
+    if ignore is not None:
+        m &= ~ignore
+    W, H = im.size
+    k = max(3, round(min(W, H) / 150)) | 1
+    m8 = cv2.morphologyEx(m.astype(np.uint8) * 255, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))
+    _, _, stats, _ = cv2.connectedComponentsWithStats(m8, connectivity=8)
+    min_side = max(8, min(W, H) * 0.02)
+    boxes = [[int(x), int(y), int(x + w), int(y + h)] for x, y, w, h, area in stats[1:]
+             if w >= min_side and h >= min_side and area >= 3 * min_side]
+    inside = lambda a, b: a is not b and a[0] >= b[0] and a[1] >= b[1] and a[2] <= b[2] and a[3] <= b[3]
+    boxes = [b for b in boxes if not any(inside(b, o) for o in boxes)]
+    return sorted(boxes, key=lambda b: (b[1] // max(1, H // 10), b[0]))
+
+
+def _locate(shot: Image.Image, design: Image.Image) -> tuple[float, float, float, float]:
+    """Where a design appears in a screenshot (scaled, maybe with chat UI around it
+    or cropped): returns (k, ox, oy, score), shot px = design px * k + (ox, oy)."""
+    import cv2
+    import numpy as np
+    g = min(1.0, 400 / max(shot.size))
+    S = np.asarray(shot.convert("L").resize((max(1, round(shot.width * g)), max(1, round(shot.height * g))), Image.BILINEAR), np.float32)
+    sh, sw = S.shape
+    D = design.convert("L")
+    W, H = D.size
+    fit = min(sw / W, sh / H)
+
+    def at(kk):
+        tw, th = round(W * kk), round(H * kk)
+        if min(tw, th) < 16:
+            return None
+        T = np.asarray(D.resize((tw, th), Image.BILINEAR), np.float32)
+        if tw <= sw and th <= sh:
+            _, sc, _, (lx, ly) = cv2.minMaxLoc(cv2.matchTemplate(S, T, cv2.TM_CCOEFF_NORMED))
+            return sc, kk, lx, ly
+        if tw >= sw and th >= sh:  # screenshot shows only part of the design
+            _, sc, _, (lx, ly) = cv2.minMaxLoc(cv2.matchTemplate(T, S, cv2.TM_CCOEFF_NORMED))
+            return sc, kk, -lx, -ly
+        return None
+
+    tries = [r for r in (at(fit * 0.3 * (1.6 / 0.3) ** (i / 35)) for i in range(36)) if r]
+    if not tries:
+        return fit / g, 0.0, 0.0, -1.0
+    best = max(tries, key=lambda r: r[0])
+    fine = [r for r in (at(best[1] * (0.95 + 0.01 * i)) for i in range(11)) if r]
+    sc, kk, lx, ly = max(fine + [best], key=lambda r: r[0])
+    return kk / g, lx / g, ly / g, float(sc)
+
+
+def map_marks(shot: Image.Image, design: Image.Image, spec: dict, color: str = "red") -> dict:
+    """Line a marked-up screenshot up with the design it shows and work out which
+    frames (see frames()) each coloured mark points at."""
+    import cv2
+    import numpy as np
+    g = min(1.0, 1000 / max(shot.size))
+    small = shot.convert("RGB")
+    if g < 1:
+        small = small.resize((round(shot.width * g), round(shot.height * g)), Image.LANCZOS)
+    k, ox, oy, score = _locate(small, design)
+    aligned = score >= 0.45
+    ignore = None
+    if aligned:  # the design's own coloured bits (titles, stickers) aren't marks
+        placed = Image.new("RGB", small.size, (128, 128, 128))
+        placed.paste(design.convert("RGB").resize((max(1, round(design.width * k)), max(1, round(design.height * k)))),
+                     (round(ox), round(oy)))
+        d = max(5, round(min(small.size) / 60)) | 1  # generous: alignment is only good to a few px
+        ignore = cv2.dilate(_color_mask(placed, color).astype(np.uint8), np.ones((d, d), np.uint8)).astype(bool)
+        kx = ky = k
+    else:  # couldn't line it up: assume the screenshot is the whole design
+        kx, ky, ox, oy = small.width / design.width, small.height / design.height, 0.0, 0.0
+    W, H = _spec_wh(spec)
+    sx, sy = design.width / W, design.height / H  # rendered picture px per spec px
+    frs = frames(spec)
+    out, outside = [], 0
+    for x0, y0, x1, y1 in find_marks(small, color, ignore):
+        b = [max(0.0, (x0 - ox) / kx / sx), max(0.0, (y0 - oy) / ky / sy),
+             min(float(W), (x1 - ox) / kx / sx), min(float(H), (y1 - oy) / ky / sy)]
+        if b[2] - b[0] < 2 or b[3] - b[1] < 2:
+            outside += 1
+            continue
+        hits = []
+        for f in frs:
+            fx0, fy0, fx1, fy1 = f["box"]
+            area = max(1.0, (fx1 - fx0) * (fy1 - fy0))
+            inter = max(0.0, min(fx1, b[2]) - max(fx0, b[0])) * max(0.0, min(fy1, b[3]) - max(fy0, b[1]))
+            if inter > 0:
+                hits.append((inter / area, f))
+        chosen = [(c, f) for c, f in hits if c >= 0.6]
+        sure = bool(chosen)
+        if not chosen and hits:  # small mark / scribble: the topmost frame under its centre
+            mx, my = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+            under = [(c, f) for c, f in hits if f["box"][0] <= mx <= f["box"][2] and f["box"][1] <= my <= f["box"][3]]
+            chosen = under[-1:] or [max(hits, key=lambda h: h[0])]
+        out.append({"box": [round(v) for v in b], "sure": sure,
+                    "frames": [{"id": f["id"], "src": f["src"], "cover": round(c * 100)} for c, f in chosen]})
+    return {"aligned": aligned, "score": round(score, 2), "marks": out, "outside": outside}
+
+
+def marks_preview(design: Image.Image, spec: dict, ids: set) -> Image.Image:
+    """The design with the given frames outlined in green and numbered."""
+    W, H = _spec_wh(spec)
+    sx, sy = design.width / W, design.height / H
+    im = design.convert("RGB")
+    d = ImageDraw.Draw(im)
+    lw = max(3, round(min(im.size) / 120))
+    f = _font("rounded", max(16, min(im.size) / 14))
+    for fr in frames(spec):
+        if fr["id"] in ids:
+            x0, y0, x1, y1 = fr["box"]
+            box = (x0 * sx, y0 * sy, x1 * sx, y1 * sy)
+            d.rectangle(box, outline=(0, 210, 60), width=lw)
+            d.text(((box[0] + box[2]) / 2, (box[1] + box[3]) / 2), fr["id"], font=f, anchor="mm",
+                   fill=(0, 210, 60), stroke_width=max(2, lw // 2), stroke_fill=(255, 255, 255))
+    return im
+
+
+def read_marks(channel_id, shot_ref: str, design_ref: str = "", color: str = "red") -> str:
+    """inspect_images marks=...: which frames of which of her designs a marked
+    screenshot points at, plus a preview put on the shelf."""
+    color = color if color in MARK_COLORS else "red"
+    shot = open_image(channel_id, shot_ref)
+    if design_ref:
+        cands = [design_ref]
+    else:
+        items = _load(channel_id)["items"]
+        cands = [k for k, v in sorted(items.items(), key=lambda kv: -kv[1].get("at", 0))
+                 if v.get("spec") and k != shot_ref][:6]
+    if not cands:
+        return f"{shot_ref}: no design of yours on this shelf to compare it with; give design_id."
+    best = None
+    for sid in cands:
+        try:
+            spec = json.loads(get_spec(channel_id, sid))
+            design = open_image(channel_id, sid)
+            res = map_marks(shot, design, spec, color)
+        except Exception:
+            continue
+        if best is None or res["score"] > best[0]["score"]:
+            best = (res, sid, spec, design)
+    if best is None:
+        return f"{shot_ref}: couldn't read {', '.join(cands)} as designs with a saved spec."
+    res, sid, spec, design = best
+    head = (f"{shot_ref} shows your design {sid} (lined up, match {res['score']})" if res["aligned"] else
+            f"{shot_ref}: couldn't line it up with {sid} for sure (match {res['score']}), so I assumed the screenshot is the whole design")
+    if not res["marks"]:
+        return head + f". No {color} marks found on the design" + (f" ({res['outside']} outside it)" if res["outside"] else "") + "."
+    lines = []
+    for n, m in enumerate(res["marks"], 1):
+        fr = ", ".join(f"frame {f['id']} ({f['src']}, {f['cover']}% inside)" for f in m["frames"]) or "no picture frame (text/background)"
+        lines.append(f"mark {n} at {m['box']}: {fr}" + ("" if m["sure"] else " - unsure, it only touches it"))
+    ids = {f["id"] for m in res["marks"] for f in m["frames"]}
+    buf = io.BytesIO()
+    marks_preview(design, spec, ids).save(buf, "PNG")
+    pid = add(channel_id, data=buf.getvalue(), ext="png", source="marks-preview",
+              note=f"frames {', '.join(sorted(ids))} of {sid} outlined")
+    return (head + f". {len(res['marks'])} {color} mark(s):\n" + "\n".join(lines)
+            + f"\nPreview with those frames outlined in green: {pid} (post_image it to double-check if anything is unsure)."
+            + f"\nTo change only those pictures: compose_image from_id={sid} swap={{\"<frame>\": \"<new img id>\", ...}}.")
+
+
 # ---------------- compose ----------------
 
 def _color(c, alpha=1.0, default=(255, 255, 255)):
@@ -548,12 +793,13 @@ def _gradient(w, h, c1, c2, angle):
     return g.crop((left, top, left + w, top + h))
 
 
-def _grid(canvas, channel_id, L, W, H, warn):
+def _grid_cells(L, W, H) -> list[tuple[str, tuple]]:
+    """(src, (x, y, w, h)) of every collage cell in a grid layer."""
     x0, y0, bw, bh = _box(L.get("box"), W, H)
     srcs = [s for s in (L.get("srcs") or []) if s][:24]
     n = len(srcs)
     if not n:
-        return
+        return []
     cols = int(L.get("cols") or 0)
     rows = int(L.get("rows") or 0)
     if not cols and not rows:
@@ -564,15 +810,25 @@ def _grid(canvas, channel_id, L, W, H, warn):
         rows = math.ceil(n / cols)
     gap = _num(L.get("gap", 6), W)
     cw, ch = (bw - gap * (cols - 1)) / cols, (bh - gap * (rows - 1)) / rows
-    imgs = _open_many(channel_id, srcs, warn)
-    sub = {k: L[k] for k in ("fit", "focus", "radius", "border", "shadow", "opacity") if k in L}
-    for i, im in enumerate(imgs):
-        if im is None:
-            continue
+    out = []
+    for i, s in enumerate(srcs):
         r, c = divmod(i, cols)
         in_row = n - r * cols if r == rows - 1 else cols  # centre a short last row
         off = (cols - min(in_row, cols)) * (cw + gap) / 2
-        _place(canvas, im, (x0 + off + c * (cw + gap), y0 + r * (ch + gap), cw, ch), sub)
+        out.append((s, (x0 + off + c * (cw + gap), y0 + r * (ch + gap), cw, ch)))
+    return out
+
+
+def _grid(canvas, channel_id, L, W, H, warn):
+    cells = _grid_cells(L, W, H)
+    if not cells:
+        return
+    imgs = _open_many(channel_id, [s for s, _ in cells], warn)
+    sub = {k: L[k] for k in ("fit", "focus", "radius", "border", "shadow", "opacity") if k in L}
+    for im, (_, box) in zip(imgs, cells):
+        if im is None:
+            continue
+        _place(canvas, im, box, sub)
 
 
 def _open_many(channel_id, refs, warn):
