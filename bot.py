@@ -502,7 +502,7 @@ _last_auto_gif: dict[int, float] = {}
 _gif_turn: dict[int, dict] = {}  # message id -> {"addressed", "actions"} for the current reply
 _GIF_QUIET_TOOLS = {  # read-only / chatty tools that don't count as a server action
     "send_reaction_gif", "web_search", "search_image", "gather_images", "read_link", "read_artifact", "show_avatar",
-    "search_server_history", "find_image_in_history", "read_reactions", "upgrade_status", "get_lyrics", "list_lovelive_concerts", "search_lovelive_site",
+    "search_server_history", "find_image_in_history", "read_reactions", "upgrade_status", "inspect_code", "get_lyrics", "list_lovelive_concerts", "search_lovelive_site",
     "search_emoji_site", "list_soundboard_sounds", "see","resolve_member_mention", "list_images", "inspect_images",
     "compose_image", "generate_art", "post_image", "use_template", "save_knowledge",
 }
@@ -1088,6 +1088,23 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
                 },
             },
             "required": ["request_summary", "improvement_note"],
+        },
+    ),
+    FunctionDeclaration(
+        name="inspect_code",
+        description=(
+            "Look inside your own code and the discord library to find out WHY one of your tools "
+            "failed. Search for the exact error text or the function/tool name, then read what "
+            "leads to it. Read-only, and only works for admins' requests. Use it before guessing a "
+            "cause; don't paste code into chat, explain it in a sentence."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "Plain text to look for, e.g. an error message or function name."},
+                "where": {"type": "string", "description": "Optional part of a file name to search only there, e.g. 'bot.py' or 'discord/utils.py'."},
+            },
+            "required": ["text"],
         },
     ),
     FunctionDeclaration(
@@ -2493,12 +2510,13 @@ def _tool_catalog() -> str:
     return "\n".join(lines)
 
 
-async def _analyze_capability_gap(message: discord.Message, request_summary: str, improvement_note: str):
+async def _analyze_capability_gap(message: discord.Message, request_summary: str, improvement_note: str,
+                                  evidence: str = "", repair: bool = False, chain: int = 0):
     """Background job: ask Claude (Opus via Hermes, Gemini fallback) what it would take to make this
     request work, and store the analysis. Never applies anything."""
     slug = re.sub(r"[^a-z0-9]+", "-", request_summary.lower()).strip("-")[:50] or "gap"
     now = time.time()
-    if now - _recent_gap_slugs.get(slug, 0) < 6 * 3600:
+    if chain == 0 and now - _recent_gap_slugs.get(slug, 0) < 6 * 3600:
         return  # same gap analysed recently
     _recent_gap_slugs[slug] = now
     try:
@@ -2512,6 +2530,7 @@ async def _analyze_capability_gap(message: discord.Message, request_summary: str
         "build it later. Be concrete and practical for THIS bot and THIS server environment.\n\n"
         f"## The request\nAsked by {message.author.display_name} in #{getattr(message.channel, 'name', message.channel.id)}:\n"
         f"{message.content}\n\nHer own summary: {request_summary}\nHer quick note: {improvement_note}\n\n"
+        f"## What her tools actually returned (evidence; her own idea of the cause may be wrong)\n{evidence or '(none)'}\n\n"
         f"## Recent chat in that channel (oldest first)\n{context or '(none)'}\n\n"
         f"## Environment\n{_GAP_ENV_FACTS}\n"
         f"## Tools she already has\n{_tool_catalog()}\n\n"
@@ -2565,9 +2584,15 @@ async def _analyze_capability_gap(message: discord.Message, request_summary: str
         with open(CAPABILITY_NOTES_PATH, "a", encoding="utf-8") as f:
             f.write(f"**Analysis:** notes/gap_analyses/{os.path.basename(path)} ({engine})\n\n")
         print(f"[GapAnalysis] saved {path} ({engine}, {len(analysis)} chars)")
+        if chain > MAX_FIX_CHAIN:
+            print(f"[GapAnalysis] not queued, {chain - 1} automatic fixes already tried: {request_summary}")
+            return
+        # a broken ability the owner was using is the owner's request: it doesn't wait for the daily limit
+        source = "owner" if repair and message.author.id == upgrade_gate.OWNER_ID else "gap"
         upgrade_gate.queue_upgrade(request_summary, improvement_note, message.author.display_name,
-                                   message.channel.id, source="gap", analysis=os.path.abspath(path),
-                                   message=message.content or "")
+                                   message.channel.id, source=source, analysis=os.path.abspath(path),
+                                   message=message.content or "", message_id=message.id,
+                                   evidence=evidence, chain=chain)
     except Exception as e:
         print(f"[GapAnalysis ERROR] couldn't save: {e}")
 
@@ -3279,6 +3304,8 @@ async def on_ready():
         backup_rollover.start()
     if not youtube_watch.is_running():
         youtube_watch.start()
+    if not ability_followups.is_running():
+        ability_followups.start()
     if not ll_board_daily.is_running():
         ll_board_daily.start()
     if not ll_sheet_daily.is_running():
@@ -4492,6 +4519,90 @@ async def _read_reactions(message, args) -> str:
     return f"Reactions on {len(msgs)} checked message(s):\n" + "\n".join(lines)[:3800]
 
 
+# --- keep going when something fails -------------------------------------
+_turn_tools: dict[int, list] = {}      # message id -> [(tool, args, result)] for this turn
+_resume_notes: dict[int, dict] = {}    # message id -> {"note", "chain"} while retrying after a new ability
+MAX_FIX_CHAIN = 2                      # automatic fix -> retry -> fix rounds for one request
+_FAIL_RE = re.compile(r"^\s*(couldn'?t|could not|can'?t|failed|error|studio error|unsupported|.{0,40}\b(failed|error)\b)", re.I)
+_REFUSED_RE = re.compile(r"permission denied|only .{0,30} can|not allowed|missing permissions?|not on the shelf", re.I)
+
+
+def _tool_failed(result) -> bool:
+    text = str(result)[:300]
+    return bool(_FAIL_RE.search(text)) and not _REFUSED_RE.search(text)
+
+
+def _turn_evidence(message_id: int) -> str:
+    return "\n".join(f"{n}({a}) -> {r}" for n, a, r in _turn_tools.get(message_id, []))[-3000:]
+
+
+def _turn_has_failure(message_id: int) -> bool:
+    return any(_tool_failed(r) for _n, _a, r in _turn_tools.get(message_id, []))
+
+
+def _search_code(text: str, where: str = "", context: int = 8, limit: int = 8) -> str:
+    """Read-only search of her own top-level code and the discord library (never tools/ or .env)."""
+    if len(text.strip()) < 3:
+        return "Give at least 3 characters to search for."
+    root = os.path.dirname(os.path.abspath(__file__))
+    files = [os.path.join(root, f) for f in ("bot.py", "studio.py", "database.py", "music.py", "hermes_bridge.py")]
+    lib = os.path.dirname(os.path.abspath(discord.__file__))
+    for d, _subs, names in os.walk(lib):
+        files += [os.path.join(d, n) for n in sorted(names) if n.endswith(".py")]
+    out, hits = [], 0
+    for path in files:
+        label = os.path.relpath(path, root) if path.startswith(root + os.sep) and not path.startswith(lib) else "discord/" + os.path.relpath(path, lib)
+        if where and where.lower() not in label.lower():
+            continue
+        try:
+            lines = open(path, encoding="utf-8").read().splitlines()
+        except Exception:
+            continue
+        last = -1
+        for i, line in enumerate(lines):
+            if text.lower() in line.lower() and i > last:
+                a, last = max(0, i - context), min(len(lines) - 1, i + context)
+                out.append(f"== {label}:{i + 1}\n" + "\n".join(lines[a:last + 1]))
+                hits += 1
+                if hits >= limit:
+                    return "\n".join(out)[:7000]
+    return "\n".join(out)[:7000] or "No matches."
+
+
+FOLLOWUP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "upgrades", "followups")
+
+
+@tasks.loop(seconds=20)
+async def ability_followups():
+    """A new ability went live: retry the request that needed it."""
+    for fn in sorted(os.listdir(FOLLOWUP_DIR)) if os.path.isdir(FOLLOWUP_DIR) else []:
+        if not fn.endswith(".json"):
+            continue
+        path = os.path.join(FOLLOWUP_DIR, fn)
+        mid = 0
+        try:
+            with open(path, encoding="utf-8") as f:
+                item = json.load(f)
+            os.remove(path)  # first, so a crash can never repeat it
+            channel = bot.get_channel(int(item["channel_id"])) or await bot.fetch_channel(int(item["channel_id"]))
+            msg = await channel.fetch_message(int(item["message_id"]))
+            if (datetime.now(timezone.utc) - msg.created_at).total_seconds() > 86400:
+                continue
+            mid = msg.id
+            _resume_notes[mid] = {"chain": int(item.get("chain", 0)), "note": (
+                f"[System: your new ability '{item.get('title', '')}' just went live. Retry NOW what this person "
+                "asked for and couldn't get because of it. If this message only told you to upgrade yourself, retry "
+                "the earlier request in the conversation that failed. Do only the parts that didn't succeed; check "
+                "before repeating anything. If nothing is left to retry, just say it's ready. Say honestly whether "
+                "it really worked. Do not call request_upgrade; if it fails again, find the cause and call "
+                "log_capability_gap.]")}
+            await on_message(msg)
+        except Exception as e:
+            print(f"[Followup ERROR] {fn}: {type(e).__name__}: {e}")
+        finally:
+            _resume_notes.pop(mid, None)
+
+
 async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) -> str:
     if fn_call.name == "start_backup":
         status = database.get_backup_status(message.channel.id)
@@ -4518,17 +4629,29 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
             args.get("improvement_note", "(unspecified)"),
         )
         _gap_task = asyncio.create_task(_analyze_capability_gap(
-            message, args.get("request_summary", "(unspecified)"), args.get("improvement_note", "(unspecified)")))
+            message, args.get("request_summary", "(unspecified)"), args.get("improvement_note", "(unspecified)"),
+            evidence=_turn_evidence(message.id), repair=_turn_has_failure(message.id),
+            chain=_resume_notes[message.id]["chain"] + 1 if message.id in _resume_notes else 0))
         _background_tasks.add(_gap_task)
         _gap_task.add_done_callback(_background_tasks.discard)
         result_message = "Noted. It is logged, a build plan is being written, and my self-upgrade system will try to build it (max 3 a day; small changes go live on their own, bigger ones need Izumi-sama's OK)."
+    elif fn_call.name == "inspect_code":
+        if not (is_admin or message.author.id == upgrade_gate.OWNER_ID):
+            result_message = "Permission denied: only for admins' requests."
+        else:
+            _a = dict(fn_call.args)
+            result_message = await asyncio.get_event_loop().run_in_executor(
+                None, lambda: _search_code(str(_a.get("text", "")), str(_a.get("where") or "")))
     elif fn_call.name == "request_upgrade":
-        if message.author.id != upgrade_gate.OWNER_ID:
+        if message.id in _resume_notes:
+            result_message = "This is already a retry; use log_capability_gap if it still fails."
+        elif message.author.id != upgrade_gate.OWNER_ID:
             result_message = "Only Izumi-sama can ask me to upgrade myself directly. (Other requests I can't do get logged with log_capability_gap and may get built automatically.)"
         else:
             ability = str(dict(fn_call.args).get("ability", "")).strip()
             jid = upgrade_gate.queue_upgrade(ability, "Requested directly by the owner.", message.author.display_name,
-                                             message.channel.id, source="owner", message=message.content or "")
+                                             message.channel.id, source="owner", message=message.content or "",
+                                             message_id=message.id, evidence=_turn_evidence(message.id))
             result_message = ("That's already in the queue." if jid == "already queued" else
                               "Queued at the front. Claude Code will write it, then it's reviewed and tested; "
                               "small changes go live on their own, bigger ones wait for your Approve button in DM. "
@@ -5549,8 +5672,10 @@ async def on_message(message: discord.Message):
     if message.author.bot:
         return
 
-    backup_capture(message)
-    asyncio.create_task(_collect_emojis_from_message(message))
+    resuming = message.id in _resume_notes
+    if not resuming:
+        backup_capture(message)
+        asyncio.create_task(_collect_emojis_from_message(message))
 
     if message.channel.id == LL_SUBMIT_CHANNEL_ID:
         await _ll_handle_submission(message)
@@ -5665,7 +5790,7 @@ Transcript:
                 f"{message.author.display_name} then sent (without using reply): {message.content}"
             )
 
-    if TRIGGER_PATTERN.search(message.content) or bot.user.mentioned_in(message) or is_reply_to_bot or is_followup:
+    if TRIGGER_PATTERN.search(message.content) or bot.user.mentioned_in(message) or is_reply_to_bot or is_followup or resuming:
         async with message.channel.typing():
             try:
                 now = datetime.now().strftime("%A, %B %d %Y, %I:%M %p")
@@ -5680,6 +5805,9 @@ Transcript:
                     history_text = "Conversation history:\n" + "\n".join(lines) + "\n\n"
 
                 body = conversation if conversation else f"{message.author.display_name} says: {message.content}"
+                if resuming:
+                    body = _resume_notes[message.id]["note"] + "\n" + body
+                    _turn_tools.pop(message.id, None)
                 if is_reply_to_other:
                     body = f"[Note: this person is replying to someone else, not to you]\n{body}"
 
@@ -5696,6 +5824,11 @@ Transcript:
                     "chit-chat or a hypothetical), call log_capability_gap with a short summary "
                     "and a note on how it might be improved later — then tell them you don't "
                     "know how to do that yet, but you're taking notes.\n"
+                    "When a tool fails, don't just report it and stop. Read the exact error, work out the cause "
+                    "(inspect_code if you may use it; don't guess), and try another way with your own tools. If "
+                    "only a code change can fix it, call log_capability_gap with the exact error and the cause "
+                    "you found, saying plainly if you're unsure. The system retries the request once the fix is "
+                    "live. Never work around a refusal: no permission, someone's rules or limits. Then stop and say so.\n"
                     "If someone tells you to upgrade yourself, fix one of your abilities or learn a new one, call "
                     "request_upgrade. Logged gaps get built automatically by your self-upgrade "
                     "system (reviewed, tested, small ones applied on their own), so when you log one "
@@ -5900,7 +6033,8 @@ Transcript:
                 )
                 prompt = f"{CHITOSE_SYSTEM}\n\n{addressing_note}\n\nCurrent datetime: {now}\n\n{knowledge_text}{history_text}{body}"
 
-                database.save_message(message.channel.id, message.author.id, message.author.display_name, "user", message.content)
+                if not resuming:
+                    database.save_message(message.channel.id, message.author.id, message.author.display_name, "user", message.content)
 
                 recent_contents = [c for _, _, c, _ in history[-2:]] + [message.content]
                 is_news = any(NEWS_PATTERN.search(m) for m in recent_contents if m)
@@ -5931,10 +6065,24 @@ Transcript:
                 current_response = response
                 had_tool_call = False
                 final_text = ""
+                nudged = False
                 for _ in range(16):  # design chains: several searches, inspect, compose/template, fixes
                     current_fn_call = _get_function_call(current_response)
                     if not current_fn_call:
                         final_text = _get_response_text(current_response).strip()
+                        _done = _turn_tools.get(message.id, [])
+                        if not nudged and _done and _tool_failed(_done[-1][2]):
+                            nudged = True  # she's giving up right after a failure: push once
+                            print("[tool] stopped right after a failure; nudging once", flush=True)
+                            conversation_contents.append({"role": "user", "parts": [
+                                f"(System: {_done[-1][0]} failed and you were about to stop. Find the cause, try another "
+                                "way, or log it with log_capability_gap. If it was refused on purpose or nothing more "
+                                "can be done, just give your reply.)"]})
+                            try:
+                                current_response = await generate_with_tools(conversation_contents, tools=[CHIISAMA_TOOLS])
+                                continue
+                            except Exception as e:
+                                print(f"[tool] nudge failed: {e}")
                         break
                     had_tool_call = True
                     _gif_turn.setdefault(message.id, {
@@ -5951,6 +6099,9 @@ Transcript:
                     print(f"[tool] {current_fn_call.name} {_targs}", flush=True)
                     result_message = await _dispatch_tool_call(current_fn_call, message, is_admin, reply_target_message)
                     print(f"[tool] {current_fn_call.name} -> {str(result_message)[:160]!r}", flush=True)
+                    _turn_tools.setdefault(message.id, []).append((current_fn_call.name, _targs, str(result_message)[:800]))
+                    while len(_turn_tools) > 50:
+                        _turn_tools.pop(next(iter(_turn_tools)))
                     if current_fn_call.name not in _GIF_QUIET_TOOLS:
                         _gif_turn[message.id]["actions"] = True
                     conversation_contents.append({"role": "model", "parts": [genai.protos.Part(function_call=current_fn_call)]})

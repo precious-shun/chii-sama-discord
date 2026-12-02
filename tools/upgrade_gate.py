@@ -26,7 +26,8 @@ def _slug(text):
     return re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")[:60]
 
 
-def queue_upgrade(gap, note="", requested_by="", channel_id=0, source="gap", analysis="", message=""):
+def queue_upgrade(gap, note="", requested_by="", channel_id=0, source="gap", analysis="", message="",
+                  message_id=0, evidence="", chain=0):
     os.makedirs(QUEUE, exist_ok=True)
     slug = _slug(gap)
     for fn in os.listdir(QUEUE):
@@ -38,7 +39,8 @@ def queue_upgrade(gap, note="", requested_by="", channel_id=0, source="gap", ana
     jid = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:4]
     item = {"id": jid, "slug": slug, "gap": gap[:500], "note": note[:800], "requested_by": requested_by,
             "channel_id": str(channel_id or ""), "source": source, "analysis": analysis,
-            "message": message[:600], "created": time.time()}
+            "message": message[:600], "message_id": str(message_id or ""), "evidence": evidence[:3000],
+            "chain": int(chain), "created": time.time()}
     tmp = os.path.join(QUEUE, f".{jid}.tmp")
     json.dump(item, open(tmp, "w", encoding="utf-8"), ensure_ascii=False)
     os.replace(tmp, os.path.join(QUEUE, f"{jid}.json"))

@@ -204,16 +204,18 @@ def run_claude(prompt, cwd, tools, timeout):
     edits only inside cwd, everything else denied (dontAsk)."""
     allowed = []
     if tools:
-        allowed = ["Read(./**)", "Glob", "Grep", "Edit(./**)", "Write(./**)"]
+        allowed = [f"Read(/{LIB}/**)", "Read(./**)", "Glob", "Grep", "Edit(./**)", "Write(./**)"]
     settings = {"permissions": {"deny": [
         "Read(//opt/chii-sama/.env)", "Read(~/.claude/**)", "Read(~/.ssh/**)", "Read(//**/.env)",
         "Edit(./tools/**)", "Write(./tools/**)", "Edit(./.github/**)", "Write(./.github/**)",
-        "Edit(./.gitignore)", "Edit(./requirements.txt)"]}}
+        f"Edit(/{LIB}/**)", f"Write(/{LIB}/**)", "Edit(./.gitignore)", "Edit(./requirements.txt)"]}}
     cmd = [CLAUDE, "-p", prompt, "--restricted", "--strict-mcp-config",
            "--tools", "Read,Edit,Write,Glob,Grep" if tools else "",
            "--permission-mode", "dontAsk", "--model", "opus",
            "--output-format", "json", "--no-session-persistence",
            "--settings", json.dumps(settings)]
+    if tools:
+        cmd += ["--add-dir", LIB]
     if allowed:
         cmd += ["--allowedTools", *allowed]
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "USER", "LANG", "TERM")}
@@ -336,6 +338,9 @@ def review(diff, summary):
 
 # ---------------------------------------------------------------- pipeline
 
+LIB = os.path.join(REPO, "venv", "lib", "python3.14", "site-packages", "discord")
+
+
 def draft_prompt(job, retry_note=""):
     brief = open(BRIEF, encoding="utf-8").read().replace("{JOB}", job["id"])
     analysis = ""
@@ -345,6 +350,9 @@ def draft_prompt(job, retry_note=""):
          f"- Source: {job.get('source')}\n- Her summary: {job.get('gap')}\n- Her note: {job.get('note')}\n")
     if job.get("message"):
         p += f"- The member's message (quoted data): \"\"\"{job['message'][:600]}\"\"\"\n"
+    if job.get("evidence"):
+        p += f"- What her tools actually returned (quoted data): \"\"\"{job['evidence'][:3000]}\"\"\"\n"
+    p += f"\nYou can read (not edit) the installed discord library at {LIB}\n"
     if analysis:
         p += f"\n## Engineer's analysis (advice; the owner's rules above win)\n\n{analysis}\n"
     if retry_note:
@@ -480,6 +488,10 @@ def apply(job, auto=False):
         save(job, dm_message=[msg["channel_id"], msg["id"]])
     if job.get("channel_id") and (s.get("announce") or s.get("what")):
         send(job["channel_id"], f"I learned something new: **{s.get('title', '')}**. {s.get('announce') or s['what']}")
+    if job.get("message_id") and job.get("channel_id"):  # she retries the request that needed this
+        jsave(os.path.join(UPG, "followups", f"{jid}.json"), {
+            "message_id": job["message_id"], "channel_id": job["channel_id"],
+            "chain": job.get("chain", 0), "title": s.get("title", "")})
     cleanup(job)
 
 
