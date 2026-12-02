@@ -4211,6 +4211,26 @@ async def _list_soundboard(message: discord.Message, source_server: str = "") ->
     return "\n".join(lines)[:3800]
 
 
+async def _upload_soundboard_sound(guild, name: str, data: bytes, volume: float, emoji, reason: str) -> str:
+    """Add a sound to a server's soundboard and return its name there. Discord takes
+    MP3 and OGG, but discord.py's helper only recognizes MP3, so OGG is posted as is."""
+    if not data.startswith(b"OggS"):
+        new = await guild.create_soundboard_sound(
+            name=name, sound=data, volume=volume, emoji=emoji, reason=reason)
+        return new.name
+    payload = {"name": name, "volume": volume,
+               "sound": "data:audio/ogg;base64," + base64.b64encode(data).decode("ascii")}
+    if emoji:
+        partial = discord.PartialEmoji.from_str(emoji) if isinstance(emoji, str) else emoji
+        if partial.id:
+            payload["emoji_id"] = str(partial.id)
+        else:
+            payload["emoji_name"] = partial.name
+    route = discord.http.Route("POST", "/guilds/{guild_id}/soundboard-sounds", guild_id=guild.id)
+    new = await bot.http.request(route, json=payload, reason=reason)
+    return new["name"]
+
+
 async def _steal_soundboard(message: discord.Message, sound_name: str, source_server: str = "",
                             new_name: str = "", emoji: str = "", volume=None) -> str:
     """Copy one soundboard sound from another shared server into this one."""
@@ -4266,9 +4286,9 @@ async def _steal_soundboard(message: discord.Message, sound_name: str, source_se
     except discord.DiscordException as e:
         return f"Couldn't download that sound: {e}"
     try:
-        new = await guild.create_soundboard_sound(
-            name=name, sound=data, volume=sound.volume if volume is None else volume,
-            emoji=use_emoji or None, reason=f"Stolen on request of {message.author}")
+        new_label = await _upload_soundboard_sound(
+            guild, name, data, sound.volume if volume is None else volume,
+            use_emoji or None, f"Stolen on request of {message.author}")
     except discord.Forbidden:
         return "I need the Create Expressions permission in this server to add sounds."
     except discord.HTTPException as e:
@@ -4278,7 +4298,7 @@ async def _steal_soundboard(message: discord.Message, sound_name: str, source_se
         return f"Discord refused that sound: {e}"
     except Exception as e:
         return f"Couldn't add that sound: {e}"
-    return f"Stole the sound '{sound.name}' from {src.name}, added here as '{new.name}'{dropped}."
+    return f"Stole the sound '{sound.name}' from {src.name}, added here as '{new_label}'{dropped}."
 
 
 async def _studio_shelve_chat_images(message, reply_target_message):
