@@ -35,6 +35,7 @@ from google.generativeai.types import FunctionDeclaration, Tool
 import database
 import hermes_bridge
 import studio
+from tools import upgrade_gate
 
 load_dotenv()
 
@@ -501,7 +502,7 @@ _last_auto_gif: dict[int, float] = {}
 _gif_turn: dict[int, dict] = {}  # message id -> {"addressed", "actions"} for the current reply
 _GIF_QUIET_TOOLS = {  # read-only / chatty tools that don't count as a server action
     "send_reaction_gif", "web_search", "search_image", "gather_images", "read_link", "read_artifact", "show_avatar",
-    "search_server_history", "find_image_in_history", "read_reactions", "get_lyrics", "list_lovelive_concerts", "search_lovelive_site",
+    "search_server_history", "find_image_in_history", "read_reactions", "upgrade_status", "get_lyrics", "list_lovelive_concerts", "search_lovelive_site",
     "search_emoji_site", "see", "resolve_member_mention", "list_images", "inspect_images",
     "compose_image", "generate_art", "post_image", "use_template", "save_knowledge",
 }
@@ -1090,31 +1091,31 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
         },
     ),
     FunctionDeclaration(
-        name="draft_self_improvement",
+        name="request_upgrade",
         description=(
-            "Draft (not apply) code for a new capability — for a gap "
-            "already logged via log_capability_gap, or one an admin "
-            "describes directly. This only writes a draft to a staging "
-            "file and DMs the admin about it for human review; it can "
-            "NEVER apply code to Chii-sama herself, restart her, or "
-            "commit/push anything. Only call this when an admin clearly "
-            "and explicitly asks her to draft/try to build/write code for "
-            "a specific missing capability — never for vague chit-chat."
+            "Izumi-sama (your owner) ONLY: when they ask you to upgrade yourself / learn to do "
+            "something / build a new ability, queue it for your self-upgrade system. Claude Code "
+            "then writes the change, it gets reviewed and tested, small ones go live by themselves "
+            "and bigger ones wait for Izumi-sama's Approve button in DM. Takes minutes to an hour, "
+            "so never say it's live yet. Gaps you log with log_capability_gap are queued "
+            "automatically (max 3 a day), so don't call this for those."
         ),
         parameters={
             "type": "object",
             "properties": {
-                "gap_summary": {
-                    "type": "string",
-                    "description": "What to try to build — the admin's own words, or a logged capability gap's summary.",
-                },
-                "approach": {
-                    "type": "string",
-                    "description": "Any steer the admin gave on how to approach it, if they gave one.",
-                },
+                "ability": {"type": "string", "description": "The ability to add, in Izumi-sama's own words plus any detail they gave."},
             },
-            "required": ["gap_summary"],
+            "required": ["ability"],
         },
+    ),
+    FunctionDeclaration(
+        name="upgrade_status",
+        description=(
+            "Show your recent self-upgrades and the queue: what's being written, waiting for "
+            "Izumi-sama's OK, live, or rolled back. Use when someone asks what you've learned "
+            "lately or how an upgrade is going."
+        ),
+        parameters={"type": "object", "properties": {}},
     ),
     FunctionDeclaration(
         name="search_server_history",
@@ -2513,176 +2514,12 @@ async def _analyze_capability_gap(message: discord.Message, request_summary: str
         with open(CAPABILITY_NOTES_PATH, "a", encoding="utf-8") as f:
             f.write(f"**Analysis:** notes/gap_analyses/{os.path.basename(path)} ({engine})\n\n")
         print(f"[GapAnalysis] saved {path} ({engine}, {len(analysis)} chars)")
+        upgrade_gate.queue_upgrade(request_summary, improvement_note, message.author.display_name,
+                                   message.channel.id, source="gap", analysis=os.path.abspath(path),
+                                   message=message.content or "")
     except Exception as e:
         print(f"[GapAnalysis ERROR] couldn't save: {e}")
 
-
-#for Chii-sama drafting (never applying) code for her own capability gaps
-STAGED_FEATURES_DIR = os.path.join(BACKUP_DIR, "..", "staged_features")
-
-_SELF_IMPROVEMENT_STYLE_EXAMPLES = '''
-Example 1 -- editing something that already exists, with a permission guard:
-
-FunctionDeclaration(
-    name="edit_role",
-    description="Change an EXISTING role's color, name, or display flags...",
-    parameters={
-        "type": "object",
-        "properties": {
-            "role_name": {"type": "string", "description": "The existing role to change."},
-            "new_color_hex": {"type": "string", "description": "New hex color, e.g. '#AB47BC', if requested."},
-        },
-        "required": ["role_name"],
-    },
-)
-
-Dispatch branch:
-elif fn_call.name == "edit_role":
-    args = dict(fn_call.args)
-    role_name = args.get("role_name", "")
-    role = discord.utils.find(
-        lambda r: r.name.lower() == role_name.lower(), message.guild.roles
-    ) or discord.utils.find(
-        lambda r: role_name.lower() in r.name.lower(), message.guild.roles
-    )
-    if not role:
-        result_message = "Couldn't find that role."
-    elif role.permissions.value != 0 and not is_admin:
-        result_message = f"Permission denied: '{role.name}' grants real permissions -- only server admins can edit it."
-    else:
-        try:
-            edit_kwargs = {}
-            new_color_hex = args.get("new_color_hex")
-            if new_color_hex:
-                edit_kwargs["color"] = discord.Color(int(new_color_hex.lstrip("#"), 16))
-            await role.edit(**edit_kwargs)
-            result_message = f"Updated role '{role.name}'."
-        except Exception as e:
-            result_message = f"Couldn't edit that role: {e}"
-
-Example 2 -- creating something new, open to everyone, with auto-created dependencies:
-
-FunctionDeclaration(
-    name="create_channel",
-    description="Create a new channel. Open to any member, not just admins...",
-    parameters={
-        "type": "object",
-        "properties": {
-            "channel_name": {"type": "string", "description": "Name for the new channel."},
-            "category_name": {"type": "string", "description": "Optional category, created if missing."},
-        },
-        "required": ["channel_name"],
-    },
-)
-
-Dispatch branch:
-elif fn_call.name == "create_channel":
-    args = dict(fn_call.args)
-    try:
-        category = None
-        category_name = args.get("category_name")
-        if category_name:
-            category = discord.utils.find(
-                lambda c: c.name.lower() == category_name.lower(), message.guild.categories
-            )
-            if not category:
-                category = await message.guild.create_category(category_name)
-        new_channel = await message.guild.create_text_channel(
-            args.get("channel_name", "new-channel"), category=category
-        )
-        result_message = f"Created channel {new_channel.mention}."
-    except Exception as e:
-        result_message = f"Couldn't create that channel: {e}"
-'''.strip()
-
-
-async def _draft_self_improvement(message: discord.Message, gap_summary: str, approach: str) -> str:
-    """Drafts (never applies) code for a new Chii-sama tool via a dedicated
-    one-shot Gemini call. Writes the raw draft to a staging file and DMs the
-    requester -- bot.py is never touched, nothing is restarted or committed."""
-    prompt = (
-        "You are drafting a NEW tool for a Discord bot called Chii-sama, built "
-        "on Python discord.py + Gemini function-calling. Study these two real "
-        "examples of the bot's existing style:\n\n"
-        f"{_SELF_IMPROVEMENT_STYLE_EXAMPLES}\n\n"
-        f"Now draft a new tool for this request:\n"
-        f"Gap: {gap_summary}\n"
-        + (f"Suggested approach: {approach}\n" if approach else "")
-        + "\nHard rules, never break these:\n"
-        "- NEVER touch kick/ban/timeout in any form.\n"
-        "- NEVER use subprocess, os.system, eval, exec, or file-system access "
-        "outside the bot's existing notes/knowledge/backups/staged_features dirs.\n"
-        "- NEVER read, log, or embed any API key, token, or secret.\n"
-        "- NEVER modify or remove an existing tool -- only add a new one.\n"
-        "- Wrap every Discord API call in try/except, returning a short, "
-        "friendly result_message string on failure, matching the examples.\n"
-        "- Gate any mutating/destructive action behind 'if not is_admin: "
-        "result_message = \"Permission denied: ...\"', same as the examples, "
-        "unless the action is clearly read-only and harmless.\n\n"
-        "Respond with ONLY a JSON object (no markdown fences, no extra text) "
-        "with exactly these keys: "
-        "\"tool_name\" (string), "
-        "\"function_declaration_code\" (the FunctionDeclaration(...) python literal, as a string), "
-        "\"dispatch_code\" (the 'elif fn_call.name == ...:' branch body, as a string), "
-        "\"helper_function_code\" (a standalone helper function if useful, else empty string), "
-        "\"addressing_note_line\" (one sentence for the bot's system-prompt instructions on when to call it), "
-        "\"explanation\" (what it does and any caveats, for a human reviewer), "
-        "\"risk_level\" (exactly one of \"low\", \"medium\", \"high\")."
-    )
-    try:
-        raw = await generate(prompt, timeout=60)
-    except Exception as e:
-        return f"Couldn't draft that — the model call failed: {e}"
-
-    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip())
-    try:
-        draft = json.loads(cleaned)
-    except Exception:
-        match = re.search(r"\{.*\}", cleaned, re.DOTALL)
-        if not match:
-            return "Couldn't parse a draft out of that — the model didn't return usable JSON."
-        try:
-            draft = json.loads(match.group(0))
-        except Exception as e:
-            return f"Couldn't parse a draft out of that: {e}"
-
-    os.makedirs(STAGED_FEATURES_DIR, exist_ok=True)
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    slug = re.sub(r"[^a-z0-9]+", "-", gap_summary.lower()).strip("-")[:40] or "gap"
-    path = os.path.join(STAGED_FEATURES_DIR, f"{timestamp}_{slug}.md")
-
-    content = (
-        f"# DRAFTED BY CHII-SAMA — NOT APPLIED — NEEDS HUMAN REVIEW\n\n"
-        f"**Requested by:** {message.author.display_name}\n"
-        f"**Gap:** {gap_summary}\n"
-        + (f"**Approach given:** {approach}\n" if approach else "")
-        + f"**Self-assessed risk:** {draft.get('risk_level', 'unknown')}\n\n"
-        f"## Explanation\n{draft.get('explanation', '(none given)')}\n\n"
-        f"## tool_name\n{draft.get('tool_name', '(none given)')}\n\n"
-        f"## FunctionDeclaration\n```python\n{draft.get('function_declaration_code', '')}\n```\n\n"
-        f"## Dispatch branch\n```python\n{draft.get('dispatch_code', '')}\n```\n\n"
-        + (f"## Helper function\n```python\n{draft.get('helper_function_code')}\n```\n\n" if draft.get('helper_function_code') else "")
-        + f"## Suggested addressing_note line\n{draft.get('addressing_note_line', '(none given)')}\n"
-    )
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(content)
-    except Exception as e:
-        return f"Drafted it but couldn't save the file: {e}"
-
-    risk = draft.get("risk_level", "unknown")
-    tool_name = draft.get("tool_name", "a new tool")
-    try:
-        await message.author.send(
-            f"Drafted **{tool_name}** for: \"{gap_summary}\"\n"
-            f"Self-assessed risk: **{risk}**\n"
-            f"Saved on the server at: `{path}`\n\n"
-            "This is only a draft — I can't apply code changes to myself. "
-            "Have it reviewed (and tested, and deployed) by a human before it's real."
-        )
-        return f"Drafted something for that (risk: {risk}) — sent you the details in a DM. I can't apply changes to myself, so have it reviewed before it's real."
-    except Exception:
-        return f"Drafted something for that (risk: {risk}), saved at `{path}` on the server, but couldn't DM you — I can't apply changes to myself, so have it reviewed before it's real."
 
 #for Chii-sama's self-updating knowledge base
 def _save_knowledge(topic: str, fact: str):
@@ -3149,6 +2986,7 @@ CHITOSE_SYSTEM = (
 intents = discord.Intents.default()
 intents.message_content = True
 bot = commands.Bot(command_prefix="!", intents=intents)
+upgrade_gate.setup(bot)
 
 TRIGGER_PATTERN = re.compile(r'chii[\s-]?sama|chitose|karasuma', re.IGNORECASE)
 BEYOND_PATTERN = re.compile(r'^\?beyond\s+(\S+)', re.IGNORECASE)
@@ -4448,15 +4286,20 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
             message, args.get("request_summary", "(unspecified)"), args.get("improvement_note", "(unspecified)")))
         _background_tasks.add(_gap_task)
         _gap_task.add_done_callback(_background_tasks.discard)
-        result_message = "Noted — logged for future improvement, and a full build plan is being written up for the owner."
-    elif fn_call.name == "draft_self_improvement":
-        args = dict(fn_call.args)
-        if not is_admin:
-            result_message = "Permission denied: only server admins can ask me to draft new capabilities."
+        result_message = "Noted. It is logged, a build plan is being written, and my self-upgrade system will try to build it (max 3 a day; small changes go live on their own, bigger ones need Izumi-sama's OK)."
+    elif fn_call.name == "request_upgrade":
+        if message.author.id != upgrade_gate.OWNER_ID:
+            result_message = "Only Izumi-sama can ask me to upgrade myself directly. (Other requests I can't do get logged with log_capability_gap and may get built automatically.)"
         else:
-            result_message = await _draft_self_improvement(
-                message, args.get("gap_summary", ""), args.get("approach", "")
-            )
+            ability = str(dict(fn_call.args).get("ability", "")).strip()
+            jid = upgrade_gate.queue_upgrade(ability, "Requested directly by the owner.", message.author.display_name,
+                                             message.channel.id, source="owner", message=message.content or "")
+            result_message = ("That's already in the queue." if jid == "already queued" else
+                              "Queued at the front. Claude Code will write it, then it's reviewed and tested; "
+                              "small changes go live on their own, bigger ones wait for your Approve button in DM. "
+                              "I'll announce it here when it's live.")
+    elif fn_call.name == "upgrade_status":
+        result_message = upgrade_gate.status_text()
     elif fn_call.name == "search_server_history":
         args = dict(fn_call.args)
         author = str(args.get("author") or "").strip()
@@ -5611,12 +5454,10 @@ Transcript:
                     "chit-chat or a hypothetical), call log_capability_gap with a short summary "
                     "and a note on how it might be improved later — then tell them you don't "
                     "know how to do that yet, but you're taking notes.\n"
-                    "If an admin explicitly asks you to draft/try to build/write "
-                    "code for a missing capability (yours or one already logged), "
-                    "call draft_self_improvement with a short gap_summary (and "
-                    "approach if they gave one). This only drafts a file for a "
-                    "human to review — it never changes, restarts, or redeploys "
-                    "you, so never imply the capability is live afterward.\n"
+                    "If Izumi-sama asks you to upgrade yourself or learn a new ability, call "
+                    "request_upgrade. Logged gaps get built automatically by your self-upgrade "
+                    "system (reviewed, tested, small ones applied on their own), so when you log one "
+                    "you can say you'll try to learn it, but never claim it's live until it is.\n"
                     "You may already know things from your knowledge base (shown "
                     "below if relevant) — use them naturally, as if you remembered "
                     "them yourself, and copy any URL in them exactly, character "
@@ -7674,4 +7515,7 @@ async def urban(interaction: discord.Interaction, term: str):
     view.message = msg
 
 
-bot.run(DISCORD_TOKEN)
+if os.environ.get("CHII_SMOKE"):  # upgrader test: everything loaded, don't connect (also lets tests `import bot`)
+    print(f"SMOKE OK: {len(CHIISAMA_TOOLS.function_declarations)} tools")
+else:
+    bot.run(DISCORD_TOKEN)
