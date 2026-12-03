@@ -4238,15 +4238,30 @@ async def _list_soundboard(message: discord.Message, source_server: str = "") ->
     return "\n".join(lines)[:3800]
 
 
+def _soundboard_mime(data: bytes):
+    """The audio type Discord should be told for these bytes, or None if not MP3/OGG."""
+    if data.startswith(b"OggS"):
+        return "audio/ogg"
+    if data.startswith(b"ID3"):
+        return "audio/mpeg"
+    # A bare MP3 frame: sync bits, a real MPEG version (1, 2 or 2.5), Layer III.
+    if (len(data) > 1 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0
+            and data[1] & 0x18 != 0x08 and data[1] & 0x06 == 0x02):
+        return "audio/mpeg"
+    return None
+
+
 async def _upload_soundboard_sound(guild, name: str, data: bytes, volume: float, emoji, reason: str) -> str:
     """Add a sound to a server's soundboard and return its name there. Discord takes
-    MP3 and OGG, but discord.py's helper only recognizes MP3, so OGG is posted as is."""
-    if not data.startswith(b"OggS"):
+    MP3 and OGG, but discord.py's helper only recognizes MP3s starting with "ID3" or
+    ff fb, so OGG and MP3s with another frame header are posted as is."""
+    mime = _soundboard_mime(data)
+    if mime is None or data.startswith((b"ID3", b"\xff\xfb")):
         new = await guild.create_soundboard_sound(
             name=name, sound=data, volume=volume, emoji=emoji, reason=reason)
         return new.name
     payload = {"name": name, "volume": volume,
-               "sound": "data:audio/ogg;base64," + base64.b64encode(data).decode("ascii")}
+               "sound": f"data:{mime};base64," + base64.b64encode(data).decode("ascii")}
     if emoji:
         partial = discord.PartialEmoji.from_str(emoji) if isinstance(emoji, str) else emoji
         if partial.id:
