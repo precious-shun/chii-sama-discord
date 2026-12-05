@@ -1243,7 +1243,7 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
             "properties": {
                 "name": {
                     "type": "string",
-                    "description": "The person's name or nickname as used by the requester.",
+                    "description": "The person's name or nickname as used by the requester ('self' finds your own account).",
                 },
             },
             "required": ["name"],
@@ -1327,7 +1327,10 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
             "properties": {
                 "member_name": {
                     "type": "string",
-                    "description": "The member's name, or the literal word 'me' if the requester means themselves.",
+                    "description": (
+                        "The member's name, or the literal word 'me' if the requester means themselves, "
+                        "or 'self' to give/take the role on YOU (Chii-sama's own account, e.g. a name color for yourself)."
+                    ),
                 },
                 "role_name": {
                     "type": "string",
@@ -1372,7 +1375,8 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
                     "type": "string",
                     "description": (
                         "Who to give the new role to, by name. Use the literal word 'me' if "
-                        "the requester wants it for themselves. Omit entirely if no recipient "
+                        "the requester wants it for themselves, or 'self' to give it to YOU "
+                        "(Chii-sama's own account). Omit entirely if no recipient "
                         "was mentioned."
                     ),
                 },
@@ -2866,11 +2870,54 @@ async def _find_image_in_history(message: discord.Message, description: str, aut
             "use inspect_images to double-check or post_image to show it):\n" + "\n".join(lines))
 
 
+SELF_TARGET_WORDS = ("self", "yourself", "you", "bot", "the bot")
+
+
+def _self_member_if_named(guild: discord.Guild, name: str):
+    """Returns guild.me (the bot's own member) when `name` means the bot itself:
+    'self'/'yourself'/'you'/'bot', or any of the bot's own names in this guild.
+    Needed because the backup-based lookup never sees bot messages."""
+    me = getattr(guild, "me", None)
+    n = (name or "").strip().lstrip("@").strip().casefold()
+    if me is None or not n:
+        return None
+    own = {(getattr(me, a, None) or "").casefold() for a in ("name", "display_name", "global_name", "nick")}
+    own.discard("")
+    return me if (n in SELF_TARGET_WORDS or n in own) else None
+
+
+def _find_role_by_name(guild: discord.Guild, role_name: str):
+    """Exact (case-insensitive) match first, then substring. Never @everyone, and
+    prefers normal roles over integration/bot-managed ones with the same name."""
+    low = (role_name or "").strip().casefold()
+    if not low:
+        return None
+    roles = [r for r in guild.roles if not r.is_default()]
+    for hits in ([r for r in roles if r.name.casefold() == low],
+                 [r for r in roles if low in r.name.casefold()]):
+        if hits:
+            return next((r for r in hits if not r.managed), hits[0])
+    return None
+
+
+def _role_assign_problem(guild: discord.Guild, role) -> str:
+    """Why the bot can't assign/edit `role`, or '' if it can."""
+    if role.managed:
+        return (f"'{role.name}' is a bot/integration role managed by Discord — nobody can assign or edit it. "
+                "Use (or create_role) a normal role instead.")
+    me = getattr(guild, "me", None)
+    if me is not None and role.position >= me.top_role.position:
+        return (f"'{role.name}' is at or above my highest role ('{me.top_role.name}'), so Discord won't let me "
+                "touch it. An admin has to drag it below my role in Server Settings > Roles.")
+    return ""
+
+
 async def _resolve_member(guild: discord.Guild, name: str) -> dict | None:
     """Scans backup records for this guild for an author_name matching `name`
     (exact match preferred, then substring), then confirms current membership
     via guild.fetch_member (a direct REST call — works without the privileged
-    Members intent). Returns {"id", "mention", "display_name"} or None."""
+    Members intent). Returns {"id", "mention", "display_name"} or None.
+    'self'/'you'/the bot's own name resolve to the bot itself."""
     mention_match = re.match(r"^<@!?(\d+)>$", name.strip())
     if mention_match:
         try:
@@ -2878,6 +2925,9 @@ async def _resolve_member(guild: discord.Guild, name: str) -> dict | None:
             return {"id": member.id, "mention": member.mention, "display_name": member.display_name}
         except Exception:
             return None
+    me = _self_member_if_named(guild, name)
+    if me is not None:
+        return {"id": me.id, "mention": me.mention, "display_name": me.display_name}
     name_lower = name.lower().strip().lstrip('@')
     if not name_lower:
         return None
@@ -4791,11 +4841,7 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
         if target_member and target_member["id"] == message.author.id and action == "remove" and role_name.lower() in MY_ROLE_PHRASES:
             role, result_message = _resolve_my_role(message)
         elif role_name:
-            role = discord.utils.find(
-                lambda r: r.name.lower() == role_name.lower(), message.guild.roles
-            ) or discord.utils.find(
-                lambda r: role_name.lower() in r.name.lower(), message.guild.roles
-            )
+            role = _find_role_by_name(message.guild, role_name)
             if not role:
                 result_message = "Couldn't find that role."
         if result_message:
@@ -4806,6 +4852,8 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
             result_message = "Couldn't find that role."
         elif role.permissions.value != 0 and not is_admin:
             result_message = f"Permission denied: '{role.name}' grants real permissions — only server admins can manage it."
+        elif _role_assign_problem(message.guild, role):
+            result_message = _role_assign_problem(message.guild, role)
         else:
             try:
                 member = await message.guild.fetch_member(target_member["id"])
@@ -4847,7 +4895,10 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
                     target_member_obj = await message.guild.fetch_member(resolved["id"])
 
             if member_name and not target_member_obj:
-                result_message += ", but couldn't find who to give it to."
+                result_message += (f", but couldn't find '{member_name}' to give it to. The role now exists — "
+                                   "use manage_role to assign it; don't create it again.")
+            elif target_member_obj and _role_assign_problem(message.guild, new_role):
+                result_message += f", but couldn't assign it: {_role_assign_problem(message.guild, new_role)}"
             elif target_member_obj:
                 await target_member_obj.add_roles(new_role)
                 result_message += f" and gave it to {target_member_obj.display_name}."
@@ -4862,15 +4913,13 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
         if role_name.lower() in MY_ROLE_PHRASES:
             role, result_message = _resolve_my_role(message)
         else:
-            role = discord.utils.find(
-                lambda r: r.name.lower() == role_name.lower(), message.guild.roles
-            ) or discord.utils.find(
-                lambda r: role_name.lower() in r.name.lower(), message.guild.roles
-            )
+            role = _find_role_by_name(message.guild, role_name)
             if not role:
                 result_message = "Couldn't find that role."
         if role and not result_message and role.permissions.value != 0 and not is_admin:
             result_message = f"Permission denied: '{role.name}' grants real permissions — only server admins can edit it."
+        if role and not result_message and _role_assign_problem(message.guild, role):
+            result_message = _role_assign_problem(message.guild, role)
         if role and not result_message:
             try:
                 edit_kwargs = {}
