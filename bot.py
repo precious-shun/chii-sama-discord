@@ -4067,12 +4067,20 @@ def _ll_render(entries: list[dict]) -> list[str]:
         # line), so each field line starts with a zero-width space: it's no
         # longer a list continuation, but the spaces after it still indent it
         ind = "\u200b     "
-        day_lines = [ind + d.strftime('%a, %d %b %Y') + (f" {t}" if t else "") + (f" {esc(lbl)}" if lbl else "")
+        # (owner, 2026-12-09) whatever has already passed is struck through:
+        # a past day's line on its own, and the whole entry once its last day
+        # is before today. ~~ doesn't span lines in Discord, so wrap each line.
+        def s(text, past):
+            return f"~~{text}~~" if past and text else text
+        over = (e.get("end") or e["date"]) < today
+        day_lines = [ind + s(d.strftime('%a, %d %b %Y') + (f" {t}" if t else "") + (f" {esc(lbl)}" if lbl else ""),
+                             over or d < today)
                      for d, t, lbl in days]
         # bullet + bold title, then each field on its own line inside the
         # same bullet (indented continuation lines = "shift+enter" in Discord)
-        return "\n".join([f"- **{esc(e['name'])}**", *day_lines, ind + esc(e['where'] or '-'),
-                          ind + _ll_group_emoji(e['group']) + esc(e['group'])])
+        return "\n".join([f"- {s('**' + esc(e['name']) + '**', over)}", *day_lines,
+                          ind + s(esc(e['where'] or '-'), over),
+                          ind + s(_ll_group_emoji(e['group']) + esc(e['group']), over)])
 
     # Month headings ("## NOVEMBER") and a year heading ("# 2027") whenever the
     # year changes from the current one (user's layout, 2026-11-23). The today
