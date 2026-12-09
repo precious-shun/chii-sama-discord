@@ -503,7 +503,7 @@ _gif_turn: dict[int, dict] = {}  # message id -> {"addressed", "actions"} for th
 _GIF_QUIET_TOOLS = {  # read-only / chatty tools that don't count as a server action
     "send_reaction_gif", "web_search", "search_image", "gather_images", "read_link", "read_artifact", "show_avatar",
     "search_server_history", "find_image_in_history", "read_reactions", "upgrade_status", "inspect_code", "get_lyrics", "list_lovelive_concerts", "search_lovelive_site",
-    "search_emoji_site", "list_soundboard_sounds", "see","resolve_member_mention", "list_images", "inspect_images",
+    "search_emoji_site", "list_soundboard_sounds", "list_roles", "see","resolve_member_mention", "list_images", "inspect_images",
     "compose_image", "generate_art", "post_image", "use_template", "save_knowledge",
 }
 
@@ -1395,7 +1395,10 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
             "real permissions; a role that grants real permissions can only "
             "be touched by a server admin (the code enforces this). NEVER "
             "use create_role for this — that makes an unwanted duplicate "
-            "role instead of fixing the real one."
+            "role instead of fixing the real one. Also works on the Server "
+            "Booster role (role_name 'Server Booster' or 'booster'; admins "
+            "only) to recolor, rename or hoist it — to move it higher use "
+            "move_role."
         ),
         parameters={
             "type": "object",
@@ -1415,6 +1418,41 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
                 "new_name": {"type": "string", "description": "New name for the role, if requested."},
                 "hoist": {"type": "boolean", "description": "Show this role separately in the member list, if requested."},
                 "mentionable": {"type": "boolean", "description": "Let anyone @-mention this role, if requested."},
+            },
+            "required": ["role_name"],
+        },
+    ),
+    FunctionDeclaration(
+        name="list_roles",
+        description=(
+            "List this server's roles from top to bottom with their color and "
+            "flags (Server Booster role, bot/integration role, shown "
+            "separately, has real permissions) and mark YOUR own top role — "
+            "the ceiling for anything you can edit or move. Read-only, open to "
+            "everyone. Call it before tidying/reordering roles (move_role) or "
+            "when unsure of a role's exact name."
+        ),
+        parameters={"type": "object", "properties": {}},
+    ),
+    FunctionDeclaration(
+        name="move_role",
+        description=(
+            "Move an existing role up or down the server's role list (e.g. put "
+            "the Server Booster role higher so boosters stand out). Admins "
+            "only (the code enforces it). Give role_name plus exactly ONE of "
+            "above_role, below_role, or to_top. Call list_roles first to see "
+            "the order. Never place a role above staff/moderator or other "
+            "permission roles unless explicitly told to — its members would "
+            "outrank the moderators. To also show it separately or recolor "
+            "it, use edit_role."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "role_name": {"type": "string", "description": "Role to move ('booster' works for the Server Booster role)."},
+                "above_role": {"type": "string", "description": "Put it directly above this role."},
+                "below_role": {"type": "string", "description": "Put it directly below this role."},
+                "to_top": {"type": "boolean", "description": "Put it as high as you're allowed (just under your own top role)."},
             },
             "required": ["role_name"],
         },
@@ -2897,12 +2935,23 @@ def _find_role_by_name(guild: discord.Guild, role_name: str):
                  [r for r in roles if low in r.name.casefold()]):
         if hits:
             return next((r for r in hits if not r.managed), hits[0])
+    if low.lstrip("@").strip() in BOOSTER_ROLE_ALIASES:
+        return getattr(guild, "premium_subscriber_role", None)
     return None
 
 
-def _role_assign_problem(guild: discord.Guild, role) -> str:
-    """Why the bot can't assign/edit `role`, or '' if it can."""
-    if role.managed:
+BOOSTER_ROLE_ALIASES = {"booster", "boosters", "server booster", "server boosters", "nitro booster", "nitro boosters"}
+
+
+def _role_assign_problem(guild: discord.Guild, role, edit: bool = False) -> str:
+    """Why the bot can't assign/edit `role`, or '' if it can. With edit=True
+    (changing the role itself, not who has it) the Server Booster role is
+    allowed: Discord lets Manage Roles edit its name/color/hoist/position,
+    it only hands out membership itself."""
+    if role.managed and not (edit and role.is_premium_subscriber()):
+        if role.is_premium_subscriber():
+            return (f"'{role.name}' is the Server Booster role — Discord gives/removes it automatically when someone "
+                    "boosts, so nobody can assign it. I CAN still recolor/rename/hoist it (edit_role) or move it (move_role).")
         return (f"'{role.name}' is a bot/integration role managed by Discord — nobody can assign or edit it. "
                 "Use (or create_role) a normal role instead.")
     me = getattr(guild, "me", None)
@@ -2910,6 +2959,78 @@ def _role_assign_problem(guild: discord.Guild, role) -> str:
         return (f"'{role.name}' is at or above my highest role ('{me.top_role.name}'), so Discord won't let me "
                 "touch it. An admin has to drag it below my role in Server Settings > Roles.")
     return ""
+
+
+def _roles_bottom_up(guild) -> list:
+    """All roles in Discord's display order, lowest first (@everyone at index 0).
+    Equal positions are tie-broken like discord.py does (higher id = lower)."""
+    return sorted(guild.roles, key=lambda r: (0 if r.is_default() else 1, r.position, -r.id))
+
+
+def _list_roles_text(guild, limit: int = 80) -> str:
+    """Top-to-bottom role list with flags, marking the bot's own top role."""
+    me = getattr(guild, "me", None)
+    my_top = me.top_role if me is not None else None
+    lines = []
+    for r in reversed(_roles_bottom_up(guild)):
+        if r.is_default():
+            continue
+        tags = []
+        if r.is_premium_subscriber():
+            tags.append("Server Booster role (Discord assigns it; I can edit/move it)")
+        elif r.managed:
+            tags.append("bot/integration role, can't be edited")
+        if r.hoist:
+            tags.append("shown separately")
+        if r.permissions.value != 0:
+            tags.append("has real permissions")
+        if my_top is not None and r.id == my_top.id:
+            tags.append("MY TOP ROLE — I can only edit/move roles below this")
+        color = f"#{r.color.value:06X}" if r.color.value else "no color"
+        lines.append(f"- {r.name} ({color})" + (f" [{'; '.join(tags)}]" if tags else ""))
+    if not lines:
+        return "This server has no roles besides @everyone."
+    more = f"\n…and {len(lines) - limit} more lower roles." if len(lines) > limit else ""
+    return "Roles, top to bottom:\n" + "\n".join(lines[:limit]) + more
+
+
+def _plan_role_move(guild, role, *, above=None, below=None, to_top: bool = False, requester=None):
+    """Works out a role reorder. Returns (positions, error): positions maps
+    role -> new position for every role that changes (for
+    guild.edit_role_positions), or error is a human-readable refusal.
+    The moved role must end up below the bot's top role and, unless the
+    requester owns the server, below the requester's own top role."""
+    if sum(map(bool, (above, below, to_top))) != 1:
+        return None, "Give exactly one of: above_role, below_role, or to_top."
+    if role.is_default():
+        return None, "@everyone can't be moved."
+    problem = _role_assign_problem(guild, role, edit=True)
+    if problem:
+        return None, problem
+    anchor = above or below
+    if anchor is not None:
+        if anchor.id == role.id:
+            return None, "That's the same role — pick a different one to move it next to."
+        if below is not None and anchor.is_default():
+            return None, "Nothing can go below @everyone."
+    order = [r for r in _roles_bottom_up(guild) if r.id != role.id]
+    me = guild.me
+    if to_top:
+        idx = next(i for i, r in enumerate(order) if r.id == me.top_role.id)
+    else:
+        idx = next(i for i, r in enumerate(order) if r.id == anchor.id) + (1 if above is not None else 0)
+    order.insert(idx, role)
+    pos_of = {r.id: i for i, r in enumerate(order)}
+    if pos_of[role.id] >= pos_of[me.top_role.id]:
+        return None, (f"That would put '{role.name}' at or above my own top role ('{me.top_role.name}'), and "
+                      "Discord won't let me. An admin can drag my role higher in Server Settings > Roles first.")
+    if requester is not None and requester.id != guild.owner_id:
+        req_top = requester.top_role
+        if role.position >= req_top.position or pos_of[role.id] >= pos_of[req_top.id]:
+            return None, (f"You can only move roles that stay below your own highest role ('{req_top.name}').")
+    ceiling = pos_of[me.top_role.id]
+    positions = {r: i for i, r in enumerate(order) if 0 < i < ceiling and r.position != i}
+    return positions, ""
 
 
 async def _resolve_member(guild: discord.Guild, name: str) -> dict | None:
@@ -4918,8 +5039,11 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
                 result_message = "Couldn't find that role."
         if role and not result_message and role.permissions.value != 0 and not is_admin:
             result_message = f"Permission denied: '{role.name}' grants real permissions — only server admins can edit it."
-        if role and not result_message and _role_assign_problem(message.guild, role):
-            result_message = _role_assign_problem(message.guild, role)
+        if role and not result_message and role.is_premium_subscriber() and not is_admin:
+            result_message = (f"Permission denied: '{role.name}' is the Server Booster role — it belongs to everyone "
+                              "who boosts, so only a server admin can change how it looks.")
+        if role and not result_message and _role_assign_problem(message.guild, role, edit=True):
+            result_message = _role_assign_problem(message.guild, role, edit=True)
         if role and not result_message:
             try:
                 edit_kwargs = {}
@@ -4937,6 +5061,43 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
                 result_message = f"Updated role '{role.name}'."
             except Exception as e:
                 result_message = f"Couldn't edit that role: {e}"
+    elif fn_call.name == "list_roles":
+        result_message = _list_roles_text(message.guild) if message.guild else "Roles only exist in a server."
+    elif fn_call.name == "move_role":
+        args = dict(fn_call.args)
+        if not is_admin:
+            result_message = "Permission denied: only server admins can reorder roles, since it changes who outranks whom."
+        elif not message.guild.me.guild_permissions.manage_roles:
+            result_message = "I don't have the Manage Roles permission here."
+        else:
+            names = {k: (args.get(k) or "").strip() for k in ("role_name", "above_role", "below_role")}
+            found = {k: (_find_role_by_name(message.guild, v) if v else None) for k, v in names.items()}
+            missing = [names[k] for k in names if names[k] and found[k] is None]
+            if not names["role_name"]:
+                result_message = "Which role should I move?"
+            elif missing:
+                result_message = f"Couldn't find the role '{missing[0]}'. Call list_roles to see the exact names."
+            else:
+                positions, result_message = _plan_role_move(
+                    message.guild, found["role_name"], above=found["above_role"], below=found["below_role"],
+                    to_top=bool(args.get("to_top")), requester=message.author)
+                if not result_message:
+                    role = found["role_name"]
+                    try:
+                        if positions:
+                            await message.guild.edit_role_positions(
+                                positions=positions,
+                                reason=f"Chii-sama move_role for {message.author} ({message.author.id})")
+                        order = [r for r in _roles_bottom_up(message.guild)]
+                        i = next((n for n, r in enumerate(order) if r.id == role.id), None)
+                        up = order[i + 1].name if i is not None and i + 1 < len(order) else "nothing"
+                        down = order[i - 1].name if i else "nothing"
+                        result_message = (f"Moved '{role.name}'. It now sits below '{up}' and above '{down}'."
+                                          if positions else f"'{role.name}' is already there.")
+                    except discord.Forbidden:
+                        result_message = "Discord said Missing Permissions — my role probably needs to be higher."
+                    except discord.HTTPException as e:
+                        result_message = f"Discord refused the reorder: {e.text or e}"
     elif fn_call.name == "delete_role":
         args = dict(fn_call.args)
         if not is_admin:
@@ -5977,6 +6138,11 @@ Transcript:
                     "delete_role.\n"
                     "If an admin clearly asks to permanently delete a role "
                     "entirely, call delete_role.\n"
+                    "To tidy roles or spotlight one (e.g. the Server Booster "
+                    "role): list_roles to see the order, edit_role to "
+                    "hoist/recolor it, and move_role (admins) to move it up — "
+                    "but keep it below staff/permission roles unless told "
+                    "otherwise.\n"
                     "If anyone clearly asks you to create a channel, call "
                     "create_channel (text or voice) — this is open to "
                     "everyone, not just admins. Renaming, archiving, or "
