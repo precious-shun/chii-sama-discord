@@ -503,7 +503,7 @@ _gif_turn: dict[int, dict] = {}  # message id -> {"addressed", "actions"} for th
 _GIF_QUIET_TOOLS = {  # read-only / chatty tools that don't count as a server action
     "send_reaction_gif", "web_search", "search_image", "gather_images", "read_link", "read_artifact", "show_avatar",
     "search_server_history", "find_image_in_history", "read_reactions", "upgrade_status", "inspect_code", "get_lyrics", "list_lovelive_concerts", "search_lovelive_site",
-    "search_emoji_site", "list_soundboard_sounds", "list_roles", "see","resolve_member_mention", "list_images", "inspect_images",
+    "search_emoji_site", "list_soundboard_sounds", "list_roles", "list_channels", "see","resolve_member_mention", "list_images", "inspect_images",
     "compose_image", "generate_art", "post_image", "use_template", "save_knowledge",
 }
 
@@ -1503,17 +1503,37 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
     FunctionDeclaration(
         name="rename_channel",
         description=(
-            "Rename a channel and/or change its topic/description. Open to "
-            "everyone. Only call this when someone clearly and explicitly asks."
+            "Rename any channel — text, voice, forum OR a category — and/or "
+            "change a text channel's topic, and/or move it: into another "
+            "category (move_to_category) and/or next to another channel "
+            "(above_channel/below_channel; for a category, next to another "
+            "category). One channel per call; to tidy/re-theme a whole "
+            "server, call list_channels first, then call this once per "
+            "channel/category. Renaming is open to everyone; moving needs an "
+            "admin. Only call this when someone clearly and explicitly asks."
         ),
         parameters={
             "type": "object",
             "properties": {
-                "new_name": {"type": "string", "description": "The new channel name, if requested."},
-                "new_topic": {"type": "string", "description": "The new channel topic/description, if requested."},
-                "channel_name": {"type": "string", "description": "Which channel to change, if not the current one."},
+                "new_name": {"type": "string", "description": "The new name, if requested (emoji and symbols are fine)."},
+                "new_topic": {"type": "string", "description": "The new channel topic/description (text channels only), if requested."},
+                "channel_name": {"type": "string", "description": "Which channel or category to change (exact name from list_channels, a #mention or id), if not the current one."},
+                "move_to_category": {"type": "string", "description": "Move the channel into this category (created if it doesn't exist yet). 'none' takes it out of any category."},
+                "above_channel": {"type": "string", "description": "Place it directly above this channel (or category, when moving a category)."},
+                "below_channel": {"type": "string", "description": "Place it directly below this channel (or category, when moving a category)."},
             },
         },
+    ),
+    FunctionDeclaration(
+        name="list_channels",
+        description=(
+            "List the server's whole channel layout: every category and the "
+            "channels inside it (text/voice/forum…), top to bottom, with "
+            "private ones marked. Call this before tidying, renaming, "
+            "re-theming or reorganizing channels, or when someone asks what "
+            "channels/categories exist."
+        ),
+        parameters={"type": "object", "properties": {}},
     ),
     FunctionDeclaration(
         name="delete_channel",
@@ -3031,6 +3051,176 @@ def _plan_role_move(guild, role, *, above=None, below=None, to_top: bool = False
     ceiling = pos_of[me.top_role.id]
     positions = {r: i for i, r in enumerate(order) if 0 < i < ceiling and r.position != i}
     return positions, ""
+
+
+def _is_category(ch) -> bool:
+    return getattr(ch, "type", None) == discord.ChannelType.category
+
+
+def _channel_bucket(ch) -> int:
+    """Discord sorts text-like channels above voice-like ones inside a category."""
+    return getattr(ch, "_sorting_bucket", 4 if _is_category(ch) else 0)
+
+
+def _channels_in_display_order(guild) -> list:
+    """[(category or None, [children...]), ...] in the order Discord shows them
+    (same rules as discord.Guild.by_category)."""
+    groups: dict = {}
+    for ch in guild.channels:
+        if _is_category(ch):
+            groups.setdefault(ch.id, [])
+        else:
+            groups.setdefault(getattr(ch, "category_id", None), []).append(ch)
+    key = lambda c: (_channel_bucket(c), c.position, c.id)
+    cats = sorted((c for c in guild.channels if _is_category(c)), key=lambda c: (c.position, c.id))
+    out = [(None, sorted(groups.get(None, []), key=key))] if groups.get(None) else []
+    out += [(cat, sorted(groups.get(cat.id, []), key=key)) for cat in cats]
+    return out
+
+
+def _list_channels_text(guild, limit: int = 200) -> str:
+    """The whole channel list grouped by category, top to bottom."""
+    default_role = getattr(guild, "default_role", None)
+
+    def tags(ch):
+        t = []
+        try:
+            if default_role is not None and ch.overwrites_for(default_role).view_channel is False:
+                t.append("private")
+        except Exception:
+            pass
+        if getattr(ch, "nsfw", False):
+            t.append("nsfw")
+        return f" [{', '.join(t)}]" if t else ""
+
+    lines, total = [], 0
+    for cat, children in _channels_in_display_order(guild):
+        lines.append("(no category)" if cat is None else f"CATEGORY: {cat.name}{tags(cat)}")
+        for ch in children:
+            total += 1
+            kind = str(getattr(ch, "type", "text")).split(".")[-1]
+            lines.append(f"  - {ch.name} ({kind}){tags(ch)}")
+        if cat is not None and not children:
+            lines.append("  (empty)")
+    if not lines:
+        return "This server has no channels I can see."
+    more = f"\n…and {len(lines) - limit} more lines." if len(lines) > limit else ""
+    ncat = sum(1 for c in guild.channels if _is_category(c))
+    return (f"Channels top to bottom ({total} channels, {ncat} categories). Names are exact — "
+            "pass them as-is to rename_channel:\n" + "\n".join(lines[:limit]) + more)
+
+
+def _norm_channel_name(name: str) -> str:
+    """Lowercase, letters/digits only — so '💬・general-chat' matches 'general chat'."""
+    return re.sub(r"[\W_]+", "", (name or "").lower())
+
+
+def _find_channel_by_name(guild, name: str, *, categories_only: bool = False):
+    """Finds any channel (text, voice, forum, category…) by mention, id, exact
+    name, emoji/punctuation-insensitive name, or a unique partial name.
+    Returns (channel, error)."""
+    raw = (name or "").strip()
+    pool = [c for c in guild.channels if _is_category(c)] if categories_only else list(guild.channels)
+    what = "category" if categories_only else "channel"
+    m = re.fullmatch(r"<#(\d+)>|(\d{15,25})", raw)
+    if m:
+        cid = int(m.group(1) or m.group(2))
+        ch = next((c for c in pool if c.id == cid), None)
+        return (ch, "") if ch else (None, f"Couldn't find a {what} with id {cid}.")
+    raw = raw.lstrip("#").strip()
+    if not raw:
+        return None, f"Which {what}?"
+    for test in (lambda c: c.name == raw,
+                 lambda c: c.name.lower() == raw.lower(),
+                 lambda c: _norm_channel_name(c.name) == _norm_channel_name(raw)):
+        hits = [c for c in pool if test(c)]
+        if len(hits) == 1:
+            return hits[0], ""
+        if len(hits) > 1:
+            # Same name used by a category and a channel: prefer the non-category.
+            non_cat = [c for c in hits if not _is_category(c)]
+            if len(non_cat) == 1:
+                return non_cat[0], ""
+            return None, (f"More than one {what} is called '{raw}' — pass its id or mention instead: "
+                          + ", ".join(f"{c.name} ({c.id})" for c in hits[:8]))
+    key = _norm_channel_name(raw)
+    hits = [c for c in pool if key and key in _norm_channel_name(c.name)]
+    if len(hits) == 1:
+        return hits[0], ""
+    if hits:
+        return None, (f"'{raw}' matches several: " + ", ".join(c.name for c in hits[:10])
+                      + ". Use the exact name (list_channels shows them).")
+    return None, f"Couldn't find a {what} called '{raw}'. Call list_channels to see the exact names."
+
+
+_NO_CATEGORY_WORDS = {"none", "no category", "nothing", "top", "top level", "no-category", "uncategorized"}
+
+
+def _plan_channel_move(guild, channel, *, category_name: str = "", above_name: str = "", below_name: str = ""):
+    """Works out arguments for channel.move(). Returns (move_kwargs, new_category_name, error).
+    new_category_name is set when the named category doesn't exist yet and must be
+    created first (then put it in move_kwargs['category']). Permissions are never
+    re-synced, so private channels stay private."""
+    category_name, above_name, below_name = (s.strip() for s in (category_name or "", above_name or "", below_name or ""))
+    if above_name and below_name:
+        return None, "", "Give only one of above_channel or below_channel."
+    if not (category_name or above_name or below_name):
+        return None, "", ""
+    kwargs: dict = {"sync_permissions": False}
+    is_cat = _is_category(channel)
+    new_cat = ""
+    if category_name and not is_cat:
+        if category_name.lower() in _NO_CATEGORY_WORDS:
+            kwargs["category"] = None
+        else:
+            # Only a full-name match counts here (a partial one might be the
+            # wrong category); otherwise a new category with that name is made.
+            m = re.fullmatch(r"<#(\d+)>|(\d{15,25})", category_name)
+            cats = [c for c in guild.channels if _is_category(c)]
+            if m:
+                cid = int(m.group(1) or m.group(2))
+                exact = [c for c in cats if c.id == cid]
+                if not exact:
+                    return None, "", f"Couldn't find a category with id {cid}."
+            else:
+                key = _norm_channel_name(category_name)
+                exact = [c for c in cats if c.name.lower() == category_name.lower()] or \
+                        [c for c in cats if key and _norm_channel_name(c.name) == key]
+            if len(exact) > 1:
+                return None, "", (f"More than one category is called '{category_name}' — pass its id: "
+                                  + ", ".join(f"{c.name} ({c.id})" for c in exact[:8]))
+            if not exact:
+                new_cat = category_name
+            kwargs["category"] = exact[0] if exact else None
+    elif category_name and is_cat:
+        return None, "", f"'{channel.name}' is itself a category — categories can't go inside other categories."
+    anchor_name = above_name or below_name
+    if anchor_name:
+        anchor, err = _find_channel_by_name(guild, anchor_name, categories_only=is_cat)
+        if anchor is None:
+            return None, "", err
+        if anchor.id == channel.id:
+            return None, "", "That's the same channel — pick a different one to move it next to."
+        if is_cat != _is_category(anchor):
+            return None, "", ("Categories can only be placed next to other categories, "
+                              "and channels next to other channels.")
+        if not is_cat:
+            anchor_cat = getattr(anchor, "category", None)
+            if "category" in kwargs or new_cat:
+                want = kwargs.get("category")
+                if new_cat or (want.id if want else None) != (anchor_cat.id if anchor_cat else None):
+                    return None, "", (f"'{anchor.name}' isn't in that category — leave out "
+                                      "move_to_category, the channel goes into the anchor's category automatically.")
+            kwargs["category"] = anchor_cat
+            if _channel_bucket(anchor) != _channel_bucket(channel):
+                # Discord always lists voice below text in a category, so
+                # 'above/below' a channel of the other kind means the edge.
+                kwargs["end" if _channel_bucket(channel) < _channel_bucket(anchor) else "beginning"] = True
+                return kwargs, "", ""
+        kwargs["before" if above_name else "after"] = anchor
+    else:
+        kwargs["end"] = True
+    return kwargs, new_cat, ""
 
 
 async def _resolve_member(guild: discord.Guild, name: str) -> dict | None:
@@ -5149,29 +5339,66 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
             result_message = f"Created channel {new_channel.mention}."
         except Exception as e:
             result_message = f"Couldn't create that channel: {e}"
+    elif fn_call.name == "list_channels":
+        result_message = _list_channels_text(message.guild) if message.guild else "Channels only exist in a server."
     elif fn_call.name == "rename_channel":
         args = dict(fn_call.args)
         target_channel = message.channel
-        channel_name = args.get("channel_name")
+        channel_name = (args.get("channel_name") or "").strip()
+        result_message = None
         if channel_name:
-            target_channel = discord.utils.find(
-                lambda c: c.name.lower() == channel_name.lower(), message.guild.text_channels
-            ) or target_channel
+            target_channel, result_message = _find_channel_by_name(message.guild, channel_name)
         edit_kwargs = {}
-        new_name = args.get("new_name")
+        new_name = (args.get("new_name") or "").strip()
         if new_name:
             edit_kwargs["name"] = new_name
         new_topic = args.get("new_topic")
-        if new_topic:
-            edit_kwargs["topic"] = new_topic
-        if not edit_kwargs:
+        if new_topic and target_channel is not None:
+            if hasattr(target_channel, "topic") and not _is_category(target_channel):
+                edit_kwargs["topic"] = new_topic
+            else:
+                result_message = result_message or f"'{target_channel.name}' can't have a topic (only text channels can)."
+        move_kwargs, new_cat = None, ""
+        wants_move = any((args.get(k) or "").strip() for k in ("move_to_category", "above_channel", "below_channel"))
+        if not result_message and wants_move:
+            if not is_admin:
+                result_message = "Permission denied: only server admins can move channels around."
+            elif not message.guild.me.guild_permissions.manage_channels:
+                result_message = "I don't have the Manage Channels permission here."
+            else:
+                move_kwargs, new_cat, result_message = _plan_channel_move(
+                    message.guild, target_channel, category_name=args.get("move_to_category") or "",
+                    above_name=args.get("above_channel") or "", below_name=args.get("below_channel") or "")
+                result_message = result_message or None
+        if result_message:
+            pass
+        elif not edit_kwargs and not move_kwargs:
             result_message = "Nothing to change."
         else:
+            done = []
+            old_name = target_channel.name
+            reason = f"Chii-sama rename_channel for {message.author} ({message.author.id})"
             try:
-                await target_channel.edit(**edit_kwargs)
-                result_message = f"Updated #{target_channel.name}."
+                if edit_kwargs:
+                    await target_channel.edit(reason=reason, **edit_kwargs)
+                    done.append(f"renamed '{old_name}' to '{target_channel.name}'" if new_name else f"updated '{target_channel.name}'")
+                if move_kwargs:
+                    if new_cat:
+                        move_kwargs["category"] = await message.guild.create_category(new_cat, reason=reason)
+                        done.append(f"created category '{new_cat}'")
+                    await target_channel.move(reason=reason, **move_kwargs)
+                    cat = move_kwargs.get("category", getattr(target_channel, "category", None))
+                    where = ("into " + (f"category '{cat.name}'" if cat else "no category")) if not _is_category(target_channel) else ""
+                    anchor = move_kwargs.get("before") or move_kwargs.get("after")
+                    if anchor is not None:
+                        where += f"{' ' if where else ''}{'above' if 'before' in move_kwargs else 'below'} '{anchor.name}'"
+                    done.append(f"moved '{target_channel.name}' {where}".rstrip())
+                result_message = "Done: " + "; ".join(done) + "."
+            except discord.Forbidden:
+                result_message = ("Discord said Missing Permissions" + (f" (already done: {'; '.join(done)})" if done else "")
+                                  + " — I need Manage Channels on that channel/category.")
             except Exception as e:
-                result_message = f"Couldn't update that channel: {e}"
+                result_message = (f"Couldn't finish that: {e}" + (f" (already done: {'; '.join(done)})" if done else ""))
     elif fn_call.name == "delete_channel":
         args = dict(fn_call.args)
         if not is_admin:
@@ -6150,6 +6377,13 @@ Transcript:
                     "call rename_channel, archive_channel, or delete_channel "
                     "(delete_channel always needs an explicit channel name, "
                     "never assume 'this channel').\n"
+                    "To tidy, re-theme or reorganize the server's channels: "
+                    "call list_channels to see every category and channel, "
+                    "then rename_channel once per channel/category (it "
+                    "renames categories and voice channels too, and with "
+                    "move_to_category / above_channel / below_channel an "
+                    "admin can regroup them). Don't delete channels while "
+                    "tidying unless explicitly told to.\n"
                     "If anyone asks to make a channel private/public, or "
                     "set/clear slow mode, call set_channel_privacy or "
                     "set_channel_slowmode — both open to everyone.\n"
