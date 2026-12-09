@@ -39,7 +39,8 @@ DRAFT_TIMEOUT = 30 * 60
 
 PROTECTED_PATHS = ("tools/", ".env", ".github/", ".gitignore", "requirements.txt", "upgrades/")
 ALLOWED_PATHS = ("bot.py", "studio.py", "database.py", "music.py", "hermes_bridge.py", "templates/", "tests/")
-PROTECTED_WORDS = re.compile(r"upgrade|OWNER_ID|ARTIFACT_OWNER_ID|CHII_SMOKE", re.I)
+# OWNER_ID is matched case-sensitively: lowercase guild.owner_id / owner_id (Discord's server owner) is fine
+PROTECTED_WORDS = re.compile(r"(?i:upgrade|CHII_SMOKE)|\bOWNER_ID\b|\bARTIFACT_OWNER_ID\b")
 RISKY = re.compile(
     r"subprocess|os\.system|os\.popen|os\.exec|\beval\(|\bexec\(|__import__|importlib|os\.environ|getenv|"
     r"\.env\b|TOKEN|API_KEY|secret|password|socket|pickle|marshal|ctypes|shutil\.rmtree|os\.remove|unlink|"
