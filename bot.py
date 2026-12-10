@@ -3048,9 +3048,78 @@ def _plan_role_move(guild, role, *, above=None, below=None, to_top: bool = False
         req_top = requester.top_role
         if role.position >= req_top.position or pos_of[role.id] >= pos_of[req_top.id]:
             return None, (f"You can only move roles that stay below your own highest role ('{req_top.name}').")
-    ceiling = pos_of[me.top_role.id]
-    positions = {r: i for i, r in enumerate(order) if 0 < i < ceiling and r.position != i}
+    old = _roles_bottom_up(guild)
+    if [r.id for r in old] == [r.id for r in order]:
+        return {}, ""
+    positions = _settle_role_positions(old, order, role.id, me.top_role.position)
+    if positions is None:
+        return None, (f"I can't move '{role.name}' there without renumbering roles at or above my own top role "
+                      f"('{me.top_role.name}') — Discord's role numbers are tied/packed up there. An admin can drag "
+                      "any one role in Server Settings > Roles once (that makes Discord renumber them), then ask me again.")
     return positions, ""
+
+
+def _settle_role_positions(old: list, new: list, moved_id: int, ceiling: int):
+    """Minimal role -> position payload turning bottom-up order `old` into `new`
+    using Discord's REAL position numbers (which can have ties and gaps), touching
+    only roles that must change and never giving any role a position >= `ceiling`
+    (the bot's top-role position) — Discord rejects such a payload with 50013.
+    Returns None if no such payload exists."""
+    changed = [i for i, (a, b) in enumerate(zip(old, new)) if a.id != b.id]
+    lo, hi = changed[0], changed[-1]
+    moving_up = next(i for i, r in enumerate(old) if r.id == moved_id) < next(
+        i for i, r in enumerate(new) if r.id == moved_id)
+
+    def bottom_up(allow_ties):
+        out = {}
+        prev = new[lo - 1]
+        prev_pos = prev.position
+        for i in range(lo, len(new)):
+            r = new[i]
+            min_ok = prev_pos if (allow_ties and prev.id > r.id) else prev_pos + 1
+            p = min_ok if r.id == moved_id else max(r.position, min_ok)
+            if i > hi and p == r.position:
+                break
+            if p >= ceiling or r.position >= ceiling:
+                return None
+            if p != r.position:
+                out[r] = p
+            prev, prev_pos = r, p
+        return out
+
+    def top_down(allow_ties):
+        out = {}
+        if hi + 1 < len(new):
+            nxt, nxt_pos = new[hi + 1], new[hi + 1].position
+        else:
+            nxt, nxt_pos = None, ceiling
+        for i in range(hi, 0, -1):
+            r = new[i]
+            if nxt is None:
+                max_ok = nxt_pos - 1
+            else:
+                max_ok = nxt_pos if (allow_ties and r.id > nxt.id) else nxt_pos - 1
+            p = min(max_ok, ceiling - 1) if r.id == moved_id else min(r.position, max_ok, ceiling - 1)
+            if i < lo and p == r.position:
+                break
+            if p < 1 or r.position >= ceiling:
+                return None
+            if p != r.position:
+                out[r] = p
+            nxt, nxt_pos = r, p
+        return out
+
+    passes = (top_down, bottom_up) if moving_up else (bottom_up, top_down)
+    for ties in (False, True):
+        for fn in passes:
+            out = fn(ties)
+            if out is None:
+                continue
+            # Verify: applying the payload must give exactly the requested order.
+            sim = sorted(old, key=lambda r: (0 if r.is_default() else 1, out.get(r, r.position), -r.id))
+            if [r.id for r in sim] == [r.id for r in new] and all(p < ceiling for p in out.values()):
+                return out
+    return None
 
 
 def _is_category(ch) -> bool:
@@ -5295,7 +5364,10 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
                     except discord.Forbidden:
                         result_message = "Discord said Missing Permissions — my role probably needs to be higher."
                     except discord.HTTPException as e:
-                        result_message = f"Discord refused the reorder: {e.text or e}"
+                        sent = ", ".join(f"{r.name}: {r.position}->{p}" for r, p in (positions or {}).items())
+                        result_message = (f"Discord refused the reorder ({e.status}/{e.code}): {e.text or e}. "
+                                          f"My top role is at position {message.guild.me.top_role.position}; "
+                                          f"I sent: {sent or 'nothing'}.")
     elif fn_call.name == "delete_role":
         args = dict(fn_call.args)
         if not is_admin:
