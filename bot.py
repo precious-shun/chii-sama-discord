@@ -4228,7 +4228,7 @@ LL_SHEET_CSV = ("https://docs.google.com/spreadsheets/d/e/2PACX-1vQHeBJDlTfg5HbI
 LL_SHEET_TABS = {"main": "0", "suspended": "1254002658"}
 LL_SHEET_SNAPSHOT = os.path.join(BACKUP_DIR, "..", "notes", "ll_sheet_snapshot.json")
 LL_SHEET_ANNOUNCE_CHANNEL_ID = 1564710551421198487   # #general, Egao no Tensai Team
-LL_SITE_URL = "https://mustard-monument-stamp.ngrok-free.dev/llevents/"
+LL_SITE_URL = "https://chaos-flip-cable.ngrok-free.dev/llevents/"
 
 
 def _ll_sheet_rows() -> list[dict]:
