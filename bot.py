@@ -1536,6 +1536,34 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
         parameters={"type": "object", "properties": {}},
     ),
     FunctionDeclaration(
+        name="join_voice_channel",
+        description=(
+            "Actually join (or move to) a voice/stage channel in this server. "
+            "Call it when someone asks you to come to / join / hop into voice "
+            "or VC. channel_name can be partial and ignores emoji/separators "
+            "('position zero' finds '🎤・position-zero'); leave it empty to "
+            "join the voice channel the requester is in. You join deafened: "
+            "you can't hear or understand anyone's voice and can't talk in "
+            "voice, so keep chatting in text and never pretend to listen. "
+            "Report the result honestly, including the exact reason if it failed."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "channel_name": {"type": "string", "description": "Voice channel name (partial ok), #mention or id; empty = the requester's current voice channel."},
+            },
+        },
+    ),
+    FunctionDeclaration(
+        name="leave_voice_channel",
+        description=(
+            "Leave/disconnect from the voice channel you're in for this "
+            "server (also clears the music queue). Call when asked to leave, "
+            "disconnect or get out of voice/VC."
+        ),
+        parameters={"type": "object", "properties": {}},
+    ),
+    FunctionDeclaration(
         name="delete_channel",
         description=(
             "Permanently delete a channel. Only call this when an admin "
@@ -3184,13 +3212,20 @@ def _norm_channel_name(name: str) -> str:
     return re.sub(r"[\W_]+", "", (name or "").lower())
 
 
-def _find_channel_by_name(guild, name: str, *, categories_only: bool = False):
+def _is_voice_like(ch) -> bool:
+    return getattr(ch, "type", None) in (discord.ChannelType.voice, discord.ChannelType.stage_voice)
+
+
+def _find_channel_by_name(guild, name: str, *, categories_only: bool = False, voice_only: bool = False):
     """Finds any channel (text, voice, forum, category…) by mention, id, exact
     name, emoji/punctuation-insensitive name, or a unique partial name.
     Returns (channel, error)."""
     raw = (name or "").strip()
-    pool = [c for c in guild.channels if _is_category(c)] if categories_only else list(guild.channels)
-    what = "category" if categories_only else "channel"
+    if voice_only:
+        pool = [c for c in guild.channels if _is_voice_like(c)]
+    else:
+        pool = [c for c in guild.channels if _is_category(c)] if categories_only else list(guild.channels)
+    what = "category" if categories_only else ("voice channel" if voice_only else "channel")
     m = re.fullmatch(r"<#(\d+)>|(\d{15,25})", raw)
     if m:
         cid = int(m.group(1) or m.group(2))
@@ -3220,6 +3255,136 @@ def _find_channel_by_name(guild, name: str, *, categories_only: bool = False):
         return None, (f"'{raw}' matches several: " + ", ".join(c.name for c in hits[:10])
                       + ". Use the exact name (list_channels shows them).")
     return None, f"Couldn't find a {what} called '{raw}'. Call list_channels to see the exact names."
+
+
+def _humans_in_voice(ch) -> int:
+    return sum(1 for m in (getattr(ch, "members", None) or []) if not getattr(m, "bot", False))
+
+
+def _member_voice_channel(member):
+    vs = getattr(member, "voice", None)
+    return getattr(vs, "channel", None) if vs else None
+
+
+def _clear_music_queue(guild_id: int) -> None:
+    """Empties music.py's queue for this guild so a disconnect leaves no stale player state."""
+    music_mod = sys.modules.get("music")
+    if music_mod is None or not hasattr(music_mod, "_get_player"):
+        return
+    try:
+        player = music_mod._get_player(guild_id)
+        player.queue.clear()
+        player.current = None
+    except Exception:
+        pass
+
+
+async def _join_voice(guild, member, channel_name: str, is_admin: bool) -> str:
+    """Connects (or moves) her voice connection in this guild. Empty channel_name =
+    the requester's current voice channel. Returns a short result for the model."""
+    if guild is None:
+        return "Voice only works inside a server, not in DMs."
+    channel_name = (channel_name or "").strip()
+    if channel_name:
+        ch, err = _find_channel_by_name(guild, channel_name, voice_only=True)
+        if ch is None:
+            return err
+    else:
+        ch = _member_voice_channel(member)
+        if ch is None:
+            return ("The requester isn't in a voice channel and gave no channel name. "
+                    "Ask which voice channel (list_channels shows them).")
+    if not ch.permissions_for(member).connect:
+        return f"The requester can't connect to {ch.name} themselves, so I won't join it for them."
+    me = ch.permissions_for(guild.me)
+    if not me.view_channel or not me.connect:
+        return f"I don't have the Connect permission in {ch.name}; an admin has to give it to my role."
+    vc = guild.voice_client
+    if vc is not None and vc.is_connected() and vc.channel is not None:
+        if vc.channel.id == ch.id:
+            return f"Already in {ch.name}."
+        mine = _member_voice_channel(member)
+        in_my_channel = mine is not None and mine.id == vc.channel.id
+        busy = vc.is_playing() or _humans_in_voice(vc.channel) > 0
+        if busy and not (is_admin or in_my_channel):
+            return (f"I'm already in {vc.channel.name} with people/music there; only an admin or "
+                    f"someone in {vc.channel.name} can move me.")
+    if ch.user_limit and len(ch.members) >= ch.user_limit and not me.move_members:
+        return f"{ch.name} is full ({ch.user_limit} max)."
+    try:
+        if vc is not None and vc.is_connected():
+            old = vc.channel.name if vc.channel else "?"
+            await vc.move_to(ch)
+            return f"Moved from {old} to {ch.name}."
+        if vc is not None:  # stale, half-dead client blocks a new connect
+            try:
+                await vc.disconnect(force=True)
+            except Exception:
+                pass
+        await ch.connect(timeout=20, reconnect=True, self_deaf=True)
+        return (f"Joined {ch.name}. I'm deafened: I can't hear anyone in voice, only read text. "
+                f"I leave by myself ~2 minutes after everyone else has left.")
+    except asyncio.TimeoutError:
+        return f"Timed out connecting to {ch.name} (voice server/UDP problem). Try again later."
+    except discord.ConnectionClosed as e:
+        return f"Discord's voice gateway closed the connection (code {e.code})."
+    except (discord.ClientException, discord.HTTPException) as e:
+        return f"Couldn't join {ch.name}: {e}"
+    except Exception as e:
+        return f"Couldn't join {ch.name}: {type(e).__name__}: {e}"
+
+
+async def _leave_voice(guild, member, is_admin: bool) -> str:
+    if guild is None:
+        return "Voice only works inside a server."
+    vc = guild.voice_client
+    if vc is None or vc.channel is None:
+        return "I'm not in a voice channel in this server."
+    mine = _member_voice_channel(member)
+    in_my_channel = mine is not None and mine.id == vc.channel.id
+    if not (is_admin or in_my_channel or _humans_in_voice(vc.channel) == 0):
+        return f"Only someone in {vc.channel.name} with me, or an admin, can make me leave."
+    name = vc.channel.name
+    _clear_music_queue(guild.id)
+    try:
+        await vc.disconnect(force=True)
+    except Exception as e:
+        return f"Couldn't disconnect cleanly from {name}: {e}"
+    return f"Left {name} (any music queue was cleared)."
+
+
+_VOICE_IDLE_SECONDS = 120
+_voice_idle_tasks: dict[int, asyncio.Task] = {}
+
+
+def _schedule_voice_idle_check(guild) -> None:
+    """Starts/cancels the auto-leave timer depending on whether humans remain with her."""
+    vc = guild.voice_client
+    gid = guild.id
+    if vc is None or vc.channel is None or _humans_in_voice(vc.channel) > 0:
+        t = _voice_idle_tasks.pop(gid, None)
+        if t:
+            t.cancel()
+        return
+    if gid in _voice_idle_tasks:
+        return
+
+    async def _later():
+        try:
+            await asyncio.sleep(_VOICE_IDLE_SECONDS)
+            v = guild.voice_client
+            if v is not None and v.channel is not None and _humans_in_voice(v.channel) == 0:
+                _clear_music_queue(gid)
+                await v.disconnect(force=True)
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            print(f"[Voice] idle auto-leave failed: {e}")
+        finally:
+            if _voice_idle_tasks.get(gid) is asyncio.current_task():
+                _voice_idle_tasks.pop(gid, None)
+
+    _voice_idle_tasks[gid] = asyncio.create_task(_later())
 
 
 _NO_CATEGORY_WORDS = {"none", "no category", "nothing", "top", "top level", "no-category", "uncategorized"}
@@ -3487,6 +3652,7 @@ CHITOSE_SYSTEM = (
     "ALWAYS give the actual correct answer to any question. Wrap it in your personality, but never dodge or avoid the real answer. "
     "If someone asks for the time or date, the current datetime will be provided — use it. "
     "If someone is being genuinely distressed or the situation is clearly serious, you can dial back the attitude slightly — but you still do not break character entirely. "
+    "If you genuinely can't do something someone asked for, say plainly that you can't (in character is fine) — never invent a different excuse like the time of day or being busy. "
 )
 
 intents = discord.Intents.default()
@@ -5421,6 +5587,13 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
             result_message = f"Couldn't create that channel: {e}"
     elif fn_call.name == "list_channels":
         result_message = _list_channels_text(message.guild) if message.guild else "Channels only exist in a server."
+    elif fn_call.name == "join_voice_channel":
+        result_message = await _join_voice(message.guild, message.author,
+                                           str(dict(fn_call.args).get("channel_name") or ""), is_admin)
+        if message.guild is not None:
+            _schedule_voice_idle_check(message.guild)
+    elif fn_call.name == "leave_voice_channel":
+        result_message = await _leave_voice(message.guild, message.author, is_admin)
     elif fn_call.name == "rename_channel":
         args = dict(fn_call.args)
         target_channel = message.channel
@@ -6181,6 +6354,15 @@ async def on_raw_message_edit(payload: discord.RawMessageUpdateEvent):
         await _ll_refresh_board()
     elif payload.channel_id == LL_SUBMIT_CHANNEL_ID:
         await _ll_refresh_board()   # edit arrived without full message data: still rebuild
+
+
+@bot.event
+async def on_voice_state_update(member, before, after):
+    # Auto-leave a voice channel ~2 minutes after the last human leaves her.
+    try:
+        _schedule_voice_idle_check(member.guild)
+    except Exception as e:
+        print(f"[Voice] state update handling failed: {e}")
 
 
 @bot.event
