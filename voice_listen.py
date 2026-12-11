@@ -1,77 +1,55 @@
-"""Voice receive for Chii-sama, with Discord's end-to-end voice encryption (DAVE).
+"""Packet timing from one voice user (EgaoLyrics listen-along, Step 1+).
 
-discord-ext-voice-recv (0.5.2a179, June 2025) only removes the transport encryption. Since Discord turned on
-DAVE, the opus frames inside are still end-to-end encrypted, so the add-on would hand the decoder garbage.
-discord.py 2.7 already keeps a davey.DaveSession for the call (it uses it to *send*); this module makes the
-add-on's packet reader also run DaveSession.decrypt() on every received audio frame, keyed by the speaker's
-user id (looked up from the packet's SSRC).
+Uses discord-ext-voice-recv (0.5.2a179, installed with --no-deps so PyNaCl stays at the 1.6.2 discord.py needs).
+Nothing here decodes, decrypts beyond the add-on's normal transport layer, stores or forwards audio: we only note
+WHEN a packet from the target user (MatchBox) arrives. The sender is known from the RTP header's SSRC, which Discord
+maps to a user id over the (unencrypted) voice gateway, so the end-to-end encrypted (DAVE) payload is never touched.
 
-Install once (keeps PyNaCl 1.6.2 that discord.py's voice needs):
-    /opt/chii-sama/venv/bin/pip install --no-deps discord-ext-voice-recv==0.5.2a179
-
-Use:
-    import voice_listen                     # applies the patch
-    vc = await channel.connect(cls=voice_listen.VoiceRecvClient, self_deaf=False)
-    vc.listen(voice_listen.OnlyUser(target_user_id, voice_listen.voice_recv.BasicSink(on_audio)))
-
-Privacy: only listen to the people the server agreed to (OnlyUser drops everyone else before decoding).
+    import voice_listen
+    vc = await channel.connect(cls=voice_listen.VoiceRecvClient, self_deaf=False, self_mute=True)
+    voice_listen.watch(vc, MATCHBOX_ID, on_packet)   # on_packet(t_monotonic) runs on the receive thread: keep it tiny
 """
-import logging
+import struct
+import time
 
 from discord.ext import voice_recv
-from discord.ext.voice_recv import reader as _reader
+from discord.ext.voice_recv import rtp
 from discord.ext.voice_recv.voice_client import VoiceRecvClient  # noqa: F401  (re-exported for callers)
 
-try:
-    import davey
-except ImportError:  # discord.py without E2EE voice: nothing to do
-    davey = None
 
-log = logging.getLogger("chii.voice_listen")
-_orig_init = _reader.AudioReader.__init__
-
-
-def _patched_init(self, sink, voice_client, *args, **kwargs):
-    _orig_init(self, sink, voice_client, *args, **kwargs)
-    transport_decrypt = self.decryptor.decrypt_rtp
-
-    def decrypt_rtp(packet):
-        data = transport_decrypt(packet)
-        state = getattr(voice_client, "_connection", None)
-        session = getattr(state, "dave_session", None)
-        if davey is None or session is None or not getattr(state, "dave_protocol_version", 0) or not data:
-            return data
-        user_id = voice_client._ssrc_to_id.get(packet.ssrc)
-        if user_id is None:  # speaker not identified yet: can't pick the key, drop the frame as silence
-            return b"\xf8\xff\xfe"
-        try:
-            return session.decrypt(user_id, davey.MediaType.audio, bytes(data))
-        except Exception:
-            if session.can_passthrough(user_id):  # transition window: unencrypted frames are allowed
-                return data
-            log.debug("DAVE decrypt failed for user %s", user_id)
-            return b"\xf8\xff\xfe"  # opus silence frame instead of noise
-
-    self.decryptor.decrypt_rtp = decrypt_rtp
-
-
-_reader.AudioReader.__init__ = _patched_init
-
-
-class OnlyUser(voice_recv.AudioSink):
-    """Pass audio from one user only to the wrapped sink; everyone else is ignored."""
-
-    def __init__(self, user_id, sink):
-        super().__init__()
-        self.user_id = int(user_id)
-        self.sink = sink
+class NullSink(voice_recv.AudioSink):
+    """Takes raw (still encrypted) opus and throws it away: no decoder is ever created."""
 
     def wants_opus(self):
-        return self.sink.wants_opus()
+        return True
 
     def write(self, user, data):
-        if user is not None and user.id == self.user_id:
-            self.sink.write(user, data)
+        pass
 
     def cleanup(self):
-        self.sink.cleanup()
+        pass
+
+
+def watch(vc, user_id, on_packet):
+    """Start receiving on vc and call on_packet(time.monotonic()) for every RTP packet sent by user_id."""
+    user_id = int(user_id)
+    vc.listen(NullSink())
+    reader = vc._reader
+    original = reader.callback
+
+    def callback(packet_data):
+        t = time.monotonic()
+        if len(packet_data) >= 12 and not rtp.is_rtcp(packet_data):
+            ssrc = struct.unpack_from(">I", packet_data, 8)[0]
+            if vc._ssrc_to_id.get(ssrc) == user_id:
+                on_packet(t)
+        original(packet_data)
+
+    reader.callback = callback
+    # the socket reader holds the bound method it was given; point it at ours
+    try:
+        vc._connection.remove_socket_listener(original)
+        vc._connection.add_socket_listener(callback)
+    except Exception:
+        pass
+    return reader
