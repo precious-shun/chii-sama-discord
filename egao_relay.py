@@ -15,6 +15,8 @@ how far into it we are, so their karaoke lyrics run in sync. Sync happens once p
   5 s with {"type":"auth","hmac":"<hex HMAC-SHA256(key, nonce)>"} (preferred: the key never travels) or the brief's
   {"type":"auth","key":...} (works, but sends the key in clear over ws://), then get
   "state"; the server pushes song_start / song_stop / ping. All times are elapsedMs (no clock times).
+- OPEN (default, user's choice 2026-12-11): no key needed, clients get "state" as soon as they connect.
+  Set EGAO_OPEN=0 to require keys again:
 - Keys: KEYS_FILE {"<key>": "member name"} (mode 600), re-read when it changes. Make one with:
       venv/bin/python egao_relay.py add-key "<member name>"     (prints the key)
       venv/bin/python egao_relay.py list-keys / remove-key "<member name>"
@@ -38,6 +40,7 @@ MUSIC_TEXT_CHANNEL_ID = int(os.environ.get("MUSIC_TEXT_CHANNEL_ID", 0)) or None 
 RELAY_HOST = os.environ.get("EGAO_RELAY_HOST", "127.0.0.1")
 RELAY_PORT = int(os.environ.get("RELAY_PORT", 8765))
 KEYS_FILE = os.environ.get("KEYS_FILE", os.path.join(HERE, "egao_keys.json"))
+OPEN = os.environ.get("EGAO_OPEN", "1") == "1"   # user, 2026-12-11: open to anyone, no key needed (song info only)
 SILENCE_GAP = float(os.environ.get("SILENCE_GAP", 0.3))      # measured: 0.6-3.0 s between songs, never >0.1 s inside
 PAIR_WINDOW = float(os.environ.get("PAIR_WINDOW", 5.0))
 FALLBACK_AFTER = float(os.environ.get("FALLBACK_AFTER", 8.0))
@@ -343,6 +346,8 @@ class EgaoRelay(commands.Cog):
         from aiohttp import web, WSMsgType
         ws = web.WebSocketResponse(heartbeat=None)
         await ws.prepare(request)
+        if OPEN:   # no login: state right away; an "auth" from older clients just gets the state again
+            return await self._serve(ws, request.remote or "guest")
         name = None
         nonce = secrets.token_hex(16)
         await ws.send_json({"type": "challenge", "nonce": nonce})   # clients that don't use it can ignore it
@@ -360,6 +365,10 @@ class EgaoRelay(commands.Cog):
         if not name:
             await ws.close(code=4001, message=b"auth failed")
             return ws
+        return await self._serve(ws, name)
+
+    async def _serve(self, ws, name):
+        from aiohttp import WSMsgType
         log.info("Egao: %s connected", name)
         self.clients[ws] = name
         await ws.send_json({"type": "state", "song": self._song_payload()})
@@ -371,7 +380,7 @@ class EgaoRelay(commands.Cog):
                     data = json.loads(msg.data)
                 except ValueError:
                     continue
-                if isinstance(data, dict) and data.get("type") == "resync":
+                if isinstance(data, dict) and data.get("type") in ("resync", "auth"):
                     await ws.send_json({"type": "state", "song": self._song_payload()})
         finally:
             self.clients.pop(ws, None)
