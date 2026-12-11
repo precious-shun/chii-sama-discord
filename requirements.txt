@@ -45,3 +45,4 @@ wavelink==3.5.2
 yarl==1.24.2
 pillow
 opencv-python-headless<5
+discord-ext-voice-recv==0.5.2a179  # install with --no-deps (keeps PyNaCl 1.6.2); see voice_listen.py
