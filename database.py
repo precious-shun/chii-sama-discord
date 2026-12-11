@@ -170,6 +170,18 @@ def init_db():
             added_at DATETIME DEFAULT CURRENT_TIMESTAMP
         )
     """)
+    #Reaction-role menus: reacting with `emoji` on `message_id` gives `role_id`.
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS reaction_roles (
+            message_id INTEGER NOT NULL,
+            emoji TEXT NOT NULL,
+            guild_id INTEGER NOT NULL,
+            channel_id INTEGER NOT NULL,
+            role_id INTEGER NOT NULL,
+            emoji_display TEXT,
+            PRIMARY KEY (message_id, emoji)
+        )
+    """)
     conn.commit()
     try:
         c.execute("ALTER TABLE qj_main_quests ADD COLUMN channel_message_id INTEGER")
@@ -178,6 +190,45 @@ def init_db():
         pass
     _seed_quest_data(conn)
     conn.close()
+
+#for reaction-role menus
+def set_reaction_role(message_id: int, emoji: str, guild_id: int, channel_id: int, role_id: int, emoji_display: str = ""):
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        "INSERT OR REPLACE INTO reaction_roles (message_id, emoji, guild_id, channel_id, role_id, emoji_display) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (message_id, emoji, guild_id, channel_id, role_id, emoji_display or emoji),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_reaction_role(message_id: int, emoji: str) -> int | None:
+    conn = sqlite3.connect(DB_PATH)
+    row = conn.execute(
+        "SELECT role_id FROM reaction_roles WHERE message_id = ? AND emoji = ?", (message_id, emoji)
+    ).fetchone()
+    conn.close()
+    return row[0] if row else None
+
+
+def list_reaction_roles(guild_id: int) -> list[tuple]:
+    """[(message_id, channel_id, emoji_display, role_id), ...] for this guild."""
+    conn = sqlite3.connect(DB_PATH)
+    rows = conn.execute(
+        "SELECT message_id, channel_id, emoji_display, role_id FROM reaction_roles "
+        "WHERE guild_id = ? ORDER BY message_id, rowid", (guild_id,)
+    ).fetchall()
+    conn.close()
+    return rows
+
+
+def delete_reaction_roles(message_id: int) -> int:
+    conn = sqlite3.connect(DB_PATH)
+    n = conn.execute("DELETE FROM reaction_roles WHERE message_id = ?", (message_id,)).rowcount
+    conn.commit()
+    conn.close()
+    return n
 
 #for daily channel backup
 def start_backup(channel_id: int, guild_id: int, enabled_by: int, started_at: str):

@@ -1458,6 +1458,40 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
         },
     ),
     FunctionDeclaration(
+        name="reaction_role_menu",
+        description=(
+            "Self-serve reaction roles: members react with an emoji to get a "
+            "role and remove the reaction to lose it — handed out "
+            "AUTOMATICALLY by you from then on. Admins only. action 'create' "
+            "posts a new menu message in `channel` (default: here), adds "
+            "every emoji reaction to it itself and starts watching it. "
+            "'attach' adds emoji->role pairs to an EXISTING message "
+            "(message_id). 'list' shows the active menus; 'remove' stops a "
+            "menu (message_id). Only roles with no real permissions, below "
+            "your own top role. Create missing roles first with create_role."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["create", "attach", "list", "remove"]},
+                "roles": {
+                    "type": "string",
+                    "description": (
+                        "Emoji/role pairs separated by commas or new lines, e.g. "
+                        "'🎓 = Students, 🎮 = Players'. Custom server emoji as "
+                        "<:name:id> or :name:. A role without an emoji gets 1️⃣, 2️⃣… "
+                        "(create/attach)."
+                    ),
+                },
+                "channel": {"type": "string", "description": "Channel name, #mention or id to post in / where the message is (default: this channel)."},
+                "title": {"type": "string", "description": "Heading of the menu message (create). Default 'Pick your roles!'."},
+                "text": {"type": "string", "description": "Optional extra line under the heading (create)."},
+                "message_id": {"type": "string", "description": "Message id or jump link (attach/remove)."},
+            },
+            "required": ["action"],
+        },
+    ),
+    FunctionDeclaration(
         name="delete_role",
         description=(
             "Permanently delete an existing role. Only call this when an "
@@ -3007,6 +3041,222 @@ def _role_assign_problem(guild: discord.Guild, role, edit: bool = False) -> str:
         return (f"'{role.name}' is at or above my highest role ('{me.top_role.name}'), so Discord won't let me "
                 "touch it. An admin has to drag it below my role in Server Settings > Roles.")
     return ""
+
+
+# ---- reaction-role menus (react to get a role, unreact to lose it) ----
+_RR_AUTO_EMOJI = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟",
+                  "🇦", "🇧", "🇨", "🇩", "🇪", "🇫", "🇬", "🇭", "🇮", "🇯"]
+
+
+def _rr_emoji_key(emoji) -> str:
+    """Stable key for an emoji: custom emoji -> its id, unicode -> the text
+    without variation selectors (Discord may add/drop U+FE0F)."""
+    eid = getattr(emoji, "id", None)
+    if eid:
+        return str(eid)
+    name = emoji if isinstance(emoji, str) else (getattr(emoji, "name", None) or str(emoji))
+    return (name or "").replace("️", "").strip()
+
+
+def _rr_parse_emoji(guild, token: str):
+    """A str (unicode emoji) / PartialEmoji / guild Emoji for `token`, or None."""
+    t = (token or "").strip()
+    m = re.fullmatch(r"<(a?):(\w+):(\d+)>", t)
+    if m:
+        return discord.PartialEmoji(name=m.group(2), id=int(m.group(3)), animated=bool(m.group(1)))
+    m = re.fullmatch(r":(\w+):", t)
+    if m:
+        return next((e for e in getattr(guild, "emojis", []) if e.name.lower() == m.group(1).lower()), None)
+    if t and " " not in t and not re.search(r"[A-Za-z]", t) and any(ord(ch) > 0x2000 for ch in t):
+        return t
+    return None
+
+
+def _rr_parse_pairs(guild, text: str):
+    """'🎓 = Students, 🎮 = Players' -> ([(emoji, role), ...], error)."""
+    items = [i.strip() for i in re.split(r"[,;\n]+", text or "") if i.strip()]
+    if not items:
+        return [], "Which roles? Pass roles like '🎓 = Students, 🎮 = Players'."
+    pairs, used = [], set()
+    for item in items:
+        emoji, role_text = None, item
+        parts = re.split(r"\s*(?:=|->|→)\s*", item, maxsplit=1)
+        if len(parts) == 2:
+            a, b = parts
+            if _rr_parse_emoji(guild, a) is not None:
+                emoji, role_text = _rr_parse_emoji(guild, a), b
+            elif _rr_parse_emoji(guild, b) is not None:
+                emoji, role_text = _rr_parse_emoji(guild, b), a
+            else:
+                return [], f"Couldn't read an emoji in '{item}' (use a normal emoji, <:name:id> or a server :name:)."
+        elif not any(r.name.casefold() == item.casefold() for r in guild.roles):
+            first, _, rest = item.partition(" ")
+            if rest.strip() and _rr_parse_emoji(guild, first) is not None:
+                emoji, role_text = _rr_parse_emoji(guild, first), rest
+        role = _find_role_by_name(guild, role_text.strip())
+        if role is None:
+            return [], (f"Couldn't find the role '{role_text.strip()}'. Check list_roles, or make it first "
+                        "with create_role.")
+        if emoji is None:
+            emoji = next((e for e in _RR_AUTO_EMOJI if _rr_emoji_key(e) not in used), None)
+            if emoji is None:
+                return [], "Too many roles for one menu."
+        key = _rr_emoji_key(emoji)
+        if key in used:
+            return [], f"The emoji {emoji} is used twice — each role needs its own emoji."
+        used.add(key)
+        pairs.append((emoji, role))
+    if len(pairs) > 20:
+        return [], "Discord allows only 20 different reactions on a message — split it into two menus."
+    return pairs, ""
+
+
+def _rr_role_problem(guild, role) -> str:
+    """Why `role` can't be a self-serve reaction role, or ''."""
+    if role.permissions.value != 0:
+        return (f"'{role.name}' grants real permissions, so I won't let people hand it to themselves "
+                "with a reaction.")
+    return _role_assign_problem(guild, role)
+
+
+def _rr_message_id(raw) -> int | None:
+    m = re.search(r"(\d{15,25})/*\s*$", str(raw or "").strip())
+    return int(m.group(1)) if m else None
+
+
+def _rr_menu_text(title: str, text: str, pairs) -> str:
+    lines = [f"**{(title or '').strip() or 'Pick your roles!'}**"]
+    if (text or "").strip():
+        lines.append(text.strip())
+    lines.append("")
+    lines += [f"{e} — **{r.name}**" for e, r in pairs]
+    lines += ["", "React to get a role, remove your reaction to drop it."]
+    return "\n".join(lines)
+
+
+def _rr_list_text(guild) -> str:
+    rows = database.list_reaction_roles(guild.id)
+    if not rows:
+        return "No reaction-role menus are set up in this server."
+    out, last = [], None
+    for mid, cid, disp, rid in rows:
+        if mid != last:
+            ch = guild.get_channel(cid)
+            out.append(f"Menu message {mid} in #{getattr(ch, 'name', cid)} "
+                       f"(https://discord.com/channels/{guild.id}/{cid}/{mid}):")
+            last = mid
+        role = guild.get_role(rid)
+        out.append(f"  {disp} → {role.name if role else f'(deleted role {rid})'}")
+    return "\n".join(out)
+
+
+async def _reaction_role_tool(message, is_admin, args) -> str:
+    guild = message.guild
+    if guild is None:
+        return "Reaction roles only work in a server."
+    action = str(args.get("action") or "").strip().lower()
+    if action == "list":
+        return _rr_list_text(guild)
+    if not is_admin:
+        return "Permission denied: only server admins can set up or remove reaction-role menus."
+    if action == "remove":
+        mid = _rr_message_id(args.get("message_id"))
+        if not mid:
+            return "Which menu? Give its message_id (action 'list' shows them)."
+        n = database.delete_reaction_roles(mid)
+        return (f"Stopped the reaction-role menu on message {mid} ({n} emoji). The message itself is still there."
+                if n else f"There's no reaction-role menu on message {mid}.")
+    if action not in ("create", "attach"):
+        return "action must be create, attach, list or remove."
+    if not guild.me.guild_permissions.manage_roles:
+        return "I don't have the Manage Roles permission here, so I can't hand out roles."
+    pairs, err = _rr_parse_pairs(guild, str(args.get("roles") or ""))
+    if err:
+        return err
+    for _e, role in pairs:
+        problem = _rr_role_problem(guild, role)
+        if problem:
+            return problem
+    raw_mid = str(args.get("message_id") or "")
+    ch = message.channel
+    if (args.get("channel") or "").strip():
+        ch, err = _find_channel_by_name(guild, str(args.get("channel")))
+        if err:
+            return err
+    elif action == "attach":
+        link = re.search(r"/channels/\d+/(\d+)/\d+", raw_mid)
+        if link:
+            ch = guild.get_channel_or_thread(int(link.group(1))) or ch
+    if _is_category(ch) or not hasattr(ch, "fetch_message"):
+        return f"'{ch.name}' isn't a channel I can post messages in."
+    try:
+        if action == "create":
+            target = await ch.send(_rr_menu_text(args.get("title"), args.get("text"), pairs),
+                                   allowed_mentions=discord.AllowedMentions.none())
+        else:
+            mid = _rr_message_id(raw_mid)
+            if not mid:
+                return "Which message? Give message_id (id or jump link)."
+            target = await ch.fetch_message(mid)
+    except discord.NotFound:
+        return f"Couldn't find that message in #{ch.name} — pass the channel it's in, or a jump link."
+    except discord.Forbidden:
+        return f"Discord said Missing Permissions — I can't post/read in #{ch.name}."
+    except discord.HTTPException as e:
+        return f"Discord refused it: {getattr(e, 'text', '') or e}"
+    saved, failed = [], []
+    for emoji, role in pairs:
+        try:
+            await target.add_reaction(emoji)
+        except discord.HTTPException as e:
+            failed.append(f"{emoji} for {role.name} ({getattr(e, 'text', '') or e})")
+            continue
+        database.set_reaction_role(target.id, _rr_emoji_key(emoji), guild.id, ch.id, role.id, str(emoji))
+        saved.append(f"{emoji} → {role.name}")
+    where = f"#{ch.name}, message {target.id} ({target.jump_url})"
+    if not saved:
+        return f"Couldn't add any reactions on {where}: " + "; ".join(failed)
+    out = (f"Reaction-role menu {'posted' if action == 'create' else 'attached'} in {where}: "
+           + ", ".join(saved) + ". From now on members get the role by reacting and lose it by "
+           "removing the reaction — automatically.")
+    if failed:
+        out += " Couldn't add these emoji (try a different one with action 'attach'): " + "; ".join(failed)
+    return out
+
+
+async def _rr_handle_reaction(payload, add: bool, guild=None):
+    """Gives/removes the linked role when someone reacts/unreacts on a menu."""
+    if not payload.guild_id or (bot.user is not None and payload.user_id == bot.user.id):
+        return
+    role_id = database.get_reaction_role(payload.message_id, _rr_emoji_key(payload.emoji))
+    if not role_id:
+        return
+    guild = guild or bot.get_guild(payload.guild_id)
+    role = guild.get_role(role_id) if guild else None
+    if role is None:
+        return
+    member = payload.member if add else None
+    if member is None:
+        member = guild.get_member(payload.user_id)
+    if member is None:
+        try:
+            member = await guild.fetch_member(payload.user_id)
+        except discord.HTTPException:
+            return
+    if member.bot:
+        return
+    problem = _rr_role_problem(guild, role)  # re-checked: the role may have gained permissions since
+    if problem:
+        print(f"[reaction_roles] skipped {role.name}: {problem}")
+        return
+    try:
+        has = any(r.id == role.id for r in member.roles)
+        if add and not has:
+            await member.add_roles(role, reason="Reaction role")
+        elif not add and has:
+            await member.remove_roles(role, reason="Reaction role removed")
+    except discord.HTTPException as e:
+        print(f"[reaction_roles] couldn't update {role.name} for {payload.user_id}: {e}")
 
 
 def _roles_bottom_up(guild) -> list:
@@ -5496,6 +5746,8 @@ async def _dispatch_tool_call(fn_call, message, is_admin, reply_target_message) 
                 result_message = f"Couldn't edit that role: {e}"
     elif fn_call.name == "list_roles":
         result_message = _list_roles_text(message.guild) if message.guild else "Roles only exist in a server."
+    elif fn_call.name == "reaction_role_menu":
+        result_message = await _reaction_role_tool(message, is_admin, dict(fn_call.args))
     elif fn_call.name == "move_role":
         args = dict(fn_call.args)
         if not is_admin:
@@ -6379,6 +6631,16 @@ async def on_raw_bulk_message_delete(payload: discord.RawBulkMessageDeleteEvent)
 
 
 @bot.event
+async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
+    await _rr_handle_reaction(payload, add=True)
+
+
+@bot.event
+async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
+    await _rr_handle_reaction(payload, add=False)
+
+
+@bot.event
 async def on_message(message: discord.Message):
     if message.author.id == MATCHBOX_BOT_ID:
         asyncio.create_task(_post_matchbox_lyrics(message))
@@ -6632,6 +6894,12 @@ Transcript:
                     "hoist/recolor it, and move_role (admins) to move it up — "
                     "but keep it below staff/permission roles unless told "
                     "otherwise.\n"
+                    "For self-serve 'react to get a role' menus (reaction "
+                    "roles), call reaction_role_menu (admins): action "
+                    "'create' posts the menu in the chosen channel, adds the "
+                    "emoji reactions itself, and from then on members get/lose "
+                    "the role by reacting/unreacting automatically — you "
+                    "don't need to do anything else.\n"
                     "If anyone clearly asks you to create a channel, call "
                     "create_channel (text or voice) — this is open to "
                     "everyone, not just admins. Renaming, archiving, or "
