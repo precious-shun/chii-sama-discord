@@ -19,6 +19,7 @@ import discord
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import voice_listen  # noqa: E402
+voice_listen.DEBUG = {}
 
 GUILD_ID = 815841442584592406
 MATCHBOX_ID = 1145363441524166758
@@ -51,7 +52,7 @@ def on_packet(t):  # receive thread: keep tiny
         gaps.append(round(gap, 3))
     if gap >= GAP:
         runs.append((t, round(gap, 3)))
-        client.loop.call_soon_threadsafe(print, f"[{rel(t):9.3f}] MatchBox audio started (silence before: {gap if gap < 1e6 else 'first'} s)", flush=True)
+        client.loop.call_soon_threadsafe(lambda t=t, gap=gap: print(f"[{rel(t):9.3f}] MatchBox audio started (silence before: {round(gap, 3) if gap < 1e6 else 'first'} s)", flush=True))
 
 
 async def join_matchbox():
@@ -64,6 +65,11 @@ async def join_matchbox():
                 await g.voice_client.disconnect(force=True)
             vc = await ch.connect(cls=voice_listen.VoiceRecvClient, self_deaf=False, self_mute=True)
             voice_listen.watch(vc, MATCHBOX_ID, on_packet)
+            async def dbg():
+                while vc.is_connected():
+                    await asyncio.sleep(5)
+                    print(f"[{rel(time.monotonic()):9.3f}] debug: packets={voice_listen.DEBUG.get('all',0)} by_ssrc={voice_listen.DEBUG.get('ssrc',{})} ssrc_to_id={dict(vc._ssrc_to_id)} matchbox_hits={state['count']}", flush=True)
+            client.loop.create_task(dbg())
             print(f"[{rel(time.monotonic()):9.3f}] joined #{ch.name} (MatchBox is here). DAVE protocol: {vc._connection.dave_protocol_version}", flush=True)
             return
     print("MatchBox is not in a voice channel yet: waiting for it to join...", flush=True)

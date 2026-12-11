@@ -17,6 +17,9 @@ from discord.ext.voice_recv import rtp
 from discord.ext.voice_recv.voice_client import VoiceRecvClient  # noqa: F401  (re-exported for callers)
 
 
+DEBUG = None   # set to {} to count every packet by SSRC (diagnostics)
+
+
 class NullSink(voice_recv.AudioSink):
     """Takes raw (still encrypted) opus and throws it away: no decoder is ever created."""
 
@@ -39,8 +42,13 @@ def watch(vc, user_id, on_packet):
 
     def callback(packet_data):
         t = time.monotonic()
+        if DEBUG is not None:
+            DEBUG["all"] = DEBUG.get("all", 0) + 1
         if len(packet_data) >= 12 and not rtp.is_rtcp(packet_data):
             ssrc = struct.unpack_from(">I", packet_data, 8)[0]
+            if DEBUG is not None:
+                DEBUG.setdefault("ssrc", {}).setdefault(ssrc, 0)
+                DEBUG["ssrc"][ssrc] += 1
             if vc._ssrc_to_id.get(ssrc) == user_id:
                 on_packet(t)
         original(packet_data)

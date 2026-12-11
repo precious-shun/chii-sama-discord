@@ -4146,6 +4146,12 @@ async def before_backup_rollover():
 async def on_ready():
     database.init_db()
     await bot.load_extension("music")
+    try:  # EgaoLyrics listen-along relay (egao_relay.py)
+        await bot.load_extension("egao_relay")
+    except commands.ExtensionAlreadyLoaded:
+        pass
+    except Exception:
+        import traceback; traceback.print_exc()
     if not backup_rollover.is_running():
         backup_rollover.start()
     if not youtube_watch.is_running():

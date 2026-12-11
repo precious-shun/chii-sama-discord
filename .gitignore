@@ -21,3 +21,4 @@ artifact_cache/
 
 # self-upgrade jobs
 upgrades/
+egao_keys.json
