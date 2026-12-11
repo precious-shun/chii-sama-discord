@@ -10,7 +10,10 @@ how far into it we are, so their karaoke lyrics run in sync. Sync happens once p
       -# Song By: 蓮ノ空女学院スクールアイドルクラブ          <- artist
 - Start moment: the first MatchBox voice packet after >= SILENCE_GAP s of none (voice_listen.watch: packet arrival
   times only; nothing is decoded or stored, other people's audio is ignored).
-- Relay: aiohttp WebSocket on RELAY_HOST:RELAY_PORT/egao. Clients: {"type":"auth","key":...} within 5 s, then get
+- Relay: aiohttp WebSocket on RELAY_HOST:RELAY_PORT/egao, public as ws://43.134.127.115:8080/egao (Caddy, plain ws:
+  no domain for a certificate). On connect the server sends {"type":"challenge","nonce":"<hex>"}. Clients answer within
+  5 s with {"type":"auth","hmac":"<hex HMAC-SHA256(key, nonce)>"} (preferred: the key never travels) or the brief's
+  {"type":"auth","key":...} (works, but sends the key in clear over ws://), then get
   "state"; the server pushes song_start / song_stop / ping. All times are elapsedMs (no clock times).
 - Keys: KEYS_FILE {"<key>": "member name"} (mode 600), re-read when it changes. Make one with:
       venv/bin/python egao_relay.py add-key "<member name>"     (prints the key)
@@ -57,6 +60,17 @@ def _save_keys(keys):
         json.dump(keys, f, ensure_ascii=False, indent=1)
     os.chmod(tmp, 0o600)
     os.replace(tmp, KEYS_FILE)
+
+
+def _check_hmac(nonce, digest):
+    """Challenge-response: the client sends HMAC-SHA256(key, nonce) as hex, so the key never crosses the network."""
+    if not isinstance(digest, str):
+        return None
+    for k, name in _load_keys().items():
+        want = hmac.new(k.encode(), nonce.encode(), "sha256").hexdigest()
+        if hmac.compare_digest(want, digest.lower()):
+            return name
+    return None
 
 
 def _check_key(key):
@@ -330,6 +344,8 @@ class EgaoRelay(commands.Cog):
         ws = web.WebSocketResponse(heartbeat=None)
         await ws.prepare(request)
         name = None
+        nonce = secrets.token_hex(16)
+        await ws.send_json({"type": "challenge", "nonce": nonce})   # clients that don't use it can ignore it
         try:
             msg = await asyncio.wait_for(ws.receive(), timeout=5)
             if msg.type == WSMsgType.TEXT:
@@ -338,7 +354,7 @@ class EgaoRelay(commands.Cog):
                 except ValueError:
                     data = {}
                 if isinstance(data, dict) and data.get("type") == "auth":
-                    name = _check_key(data.get("key"))
+                    name = _check_hmac(nonce, data["hmac"]) if "hmac" in data else _check_key(data.get("key"))
         except asyncio.TimeoutError:
             pass
         if not name:
