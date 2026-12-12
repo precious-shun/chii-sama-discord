@@ -42,10 +42,18 @@ RELAY_PORT = int(os.environ.get("RELAY_PORT", 8765))
 KEYS_FILE = os.environ.get("KEYS_FILE", os.path.join(HERE, "egao_keys.json"))
 OPEN = os.environ.get("EGAO_OPEN", "1") == "1"   # user, 2026-12-11: open to anyone, no key needed (song info only)
 SILENCE_GAP = float(os.environ.get("SILENCE_GAP", 0.3))      # measured: 0.6-3.0 s between songs, never >0.1 s inside
+LAG_GAP = float(os.environ.get("LAG_GAP", 0.3))                # brief EgaoLyrics-lag-fix.md: mid-song gap = a lag
+MIN_CORRECTION = float(os.environ.get("MIN_CORRECTION", 0.25))  # only re-send when the lag grew this much (s)
+NORMAL_STEP = 0.02                                              # one packet = 20 ms: that much of any gap is normal
 PAIR_WINDOW = float(os.environ.get("PAIR_WINDOW", 5.0))
 FALLBACK_AFTER = float(os.environ.get("FALLBACK_AFTER", 8.0))
 
 log = logging.getLogger("chii.egao")
+if not log.handlers:   # own log file: song starts, lags, connections (no keys, no audio)
+    _h = logging.FileHandler(os.path.join(HERE, "notes", "egao.log"), encoding="utf-8")
+    _h.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+    log.addHandler(_h)
+    log.setLevel(logging.INFO)
 
 
 # ---------- member keys ----------
@@ -154,6 +162,34 @@ def parse_now_playing(message):
     }
 
 
+# ---------- lag correction (EgaoLyrics-lag-fix.md) ----------
+class LagTracker:
+    """The current song's clock: 0:00 at `start`, minus every mid-song stall of MatchBox's audio."""
+
+    def __init__(self, start, duration_ms=None):
+        self.start = start
+        self.duration_ms = duration_ms
+        self.lag_total = 0.0
+        self.lag_sent = 0.0
+
+    def elapsed_ms(self, now):
+        return max(0, round((now - self.start - self.lag_total) * 1000))
+
+    def song_is_over(self, now):
+        return bool(self.duration_ms) and self.elapsed_ms(now) >= self.duration_ms - 1000
+
+    def resume(self, now, gap):
+        """Audio came back after `gap` s of silence. Returns the lag (s) to announce, or None."""
+        if gap < LAG_GAP or self.song_is_over(now - gap):   # normal jitter, or the silence after the song's end
+            return None
+        self.lag_total += gap - NORMAL_STEP
+        if self.lag_total - self.lag_sent >= MIN_CORRECTION:
+            added = self.lag_total - self.lag_sent
+            self.lag_sent = self.lag_total
+            return added
+        return None
+
+
 # ---------- the cog ----------
 class EgaoRelay(commands.Cog):
     def __init__(self, bot):
@@ -246,13 +282,23 @@ class EgaoRelay(commands.Cog):
     def _packet(self, t):   # receive thread: only hand off at the start of a packet run
         gap = t - self.last_packet
         self.last_packet = t
-        if gap >= SILENCE_GAP:
-            self.bot.loop.call_soon_threadsafe(self._audio_started, t)
+        if gap >= min(SILENCE_GAP, LAG_GAP):   # only the first packet after a stall leaves this thread
+            self.bot.loop.call_soon_threadsafe(self._audio_started, t, gap)
 
-    def _audio_started(self, t):
-        log.info("Egao: MatchBox audio started")
-        self.audio_start = t
-        self._try_pair()
+    def _audio_started(self, t, gap=1e9):
+        cur = self.current
+        new_song_waiting = self.pending_np is not None and abs(t - self.pending_np[1]) <= PAIR_WINDOW
+        if cur and not new_song_waiting and gap < 1e6:   # mid-song stall (a skip comes with a new Now Playing)
+            lag = cur["clock"].resume(t, gap)
+            if cur["clock"].lag_total and gap >= LAG_GAP and not cur["clock"].song_is_over(t - gap):
+                log.info("egao: MatchBox lag %.2fs in %r, total %.2fs", gap, cur["info"].get("title"), cur["clock"].lag_total)
+            if lag is not None:
+                asyncio.ensure_future(self._broadcast({"type": "state", "song": self._song_payload(), "reason": "lag",
+                                                       "lagMs": round(lag * 1000)}))
+        if gap >= SILENCE_GAP:
+            log.info("Egao: MatchBox audio started")
+            self.audio_start = t
+            self._try_pair()
 
     def _now_playing(self, info):
         now = time.monotonic()
@@ -293,7 +339,7 @@ class EgaoRelay(commands.Cog):
                 except Exception:
                     m = None
             info["requestedBy"] = m.display_name if m else rid
-        self.current = {"info": info, "start": start, "source": source}
+        self.current = {"info": info, "start": start, "source": source, "clock": LagTracker(start, info.get("durationMs"))}
         log.info("Egao: song_start %r (%s)", info.get("title"), source)
         await self._broadcast({"type": "song_start", **self._song_payload()})
 
@@ -327,7 +373,7 @@ class EgaoRelay(commands.Cog):
     def _song_payload(self):
         if not self.current:
             return None
-        return {**self.current["info"], "elapsedMs": round((time.monotonic() - self.current["start"]) * 1000),
+        return {**self.current["info"], "elapsedMs": self.current["clock"].elapsed_ms(time.monotonic()),
                 "startSource": self.current["source"]}
 
     async def _broadcast(self, obj):
