@@ -56,7 +56,11 @@ SPOKEN_RULES = (
     "only the rest of the line is Japanese. "
     "MOOD: also pick the mood her line is said in: normal (dry, smug, matter-of-fact), happy (pleased, excited, praised), "
     "annoyed (complaining, scolding, exasperated) or soft (embarrassed, quiet, sincere). "
-    "Output exactly: <mood>|<spoken line>   e.g. happy|やった、私の勝ちね！" % MAX_CHARS
+    "Her mood can CHANGE within the line, like a real anime character (annoyed, then soft, then happy): split the line "
+    "into 1-3 parts, one per line, each `<mood>|<text>`. Split ONLY where a person would pause anyway (after 。！？… or a "
+    "clear comma break), never mid-phrase, and only when the mood really changes; most lines are a single part.\n"
+    "Example:\nannoyed|はぁ？何言ってんの。\nsoft|…でも、ありがと。\nhappy|ちょっとだけ嬉しかったかも！\n"
+    "Output only the parts, nothing else." % MAX_CHARS
 )
 
 
@@ -75,12 +79,45 @@ async def _to_spoken_japanese(text: str, request: str = "") -> str:
                 return ""
             d = await r.json()
     out = (d.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
-    mood, line = "normal", out
-    m = re.match(r"\s*(normal|happy|annoyed|soft)\s*\|\s*(.+)", out, re.S)
-    if m:
-        mood, line = m.group(1), m.group(2)
-    line = re.sub(r"https?://\S+|[`*_#>]", "", line).strip().strip("「」\"")
-    return mood, line[:MAX_CHARS * 2]
+    parts = []
+    for ln in out.splitlines():
+        m = re.match(r"\s*(normal|happy|annoyed|soft)\s*\|\s*(.+)", ln)
+        mood, txt = (m.group(1), m.group(2)) if m else ("normal", ln)
+        txt = re.sub(r"https?://\S+|[`*_#>]", "", txt).strip().strip("「」\"")
+        if not txt:
+            continue
+        if parts and parts[-1][0] == mood:          # same mood twice in a row: one part
+            parts[-1] = (mood, parts[-1][1] + txt)
+        else:
+            parts.append((mood, txt))
+    return parts[:3]
+
+
+async def _join(paths):
+    """Glue the mood parts into one clip: each part loudness-matched, 0.15 s pause between them."""
+    if len(paths) == 1:
+        return paths[0]
+    fd, out = tempfile.mkstemp(prefix="chii-say-", suffix=".mp3")
+    os.close(fd)
+    args, chain = [], ""
+    for i, pth in enumerate(paths):
+        args += ["-i", pth]
+    args += ["-f", "lavfi", "-t", "0.15", "-i", "anullsrc=r=44100:cl=mono"]
+    sil = len(paths)
+    for i in range(len(paths)):
+        chain += "[%d]aresample=44100,aformat=channel_layouts=mono,loudnorm=I=-16:TP=-1.5:LRA=11[p%d];" % (i, i)
+    seq = "".join("[p%d]" % i + ("[s%d]" % i if i < len(paths) - 1 else "") for i in range(len(paths)))
+    chain += "[%d]asplit=%d%s;" % (sil, max(1, len(paths) - 1), "".join("[s%d]" % i for i in range(len(paths) - 1)))
+    chain += "%sconcat=n=%d:v=0:a=1[o]" % (seq, 2 * len(paths) - 1)
+    proc = await asyncio.create_subprocess_exec("ffmpeg", "-v", "error", "-y", *args, "-filter_complex", chain, "-map", "[o]",
+                                                "-c:a", "libmp3lame", "-q:a", "2", out,
+                                                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+    _, err = await proc.communicate()
+    if proc.returncode != 0:
+        print("[voice] join failed:", err.decode()[-300:])
+        os.remove(out)
+        return paths[0]
+    return out
 
 
 async def _tts(line: str, mood: str = "normal") -> str:
@@ -115,14 +152,17 @@ async def speak(guild: discord.Guild, text: str, line: str | None = None, reques
     """Say `text` (her chat reply) in her voice channel in this guild. Never raises."""
     lock = _locks.setdefault(guild.id, asyncio.Lock())
     async with lock:
-        path = ""
+        path, pieces = "", []
         try:
-            mood = "normal"
-            if not line:
-                mood, line = await _to_spoken_japanese(text, request)
-            if not line:
+            parts = [("normal", line)] if line else await _to_spoken_japanese(text, request)
+            if not parts:
                 return
-            path = await _tts(line, mood)
+            pieces = [p for p in await asyncio.gather(*[_tts(t, m) for m, t in parts]) if p]   # all parts at once
+            if len(pieces) != len(parts):
+                return
+            path = await _join(pieces)
+            line = " / ".join("%s:%s" % (m, t) for m, t in parts)
+            mood = "+".join(m for m, _ in parts)
             vc = guild.voice_client
             if not path or not vc or not vc.is_connected():
                 return
@@ -144,9 +184,9 @@ async def speak(guild: discord.Guild, text: str, line: str | None = None, reques
         except Exception as e:
             print("[voice] speak failed:", e)
         finally:
-            if path:
+            for pth in set(pieces + ([path] if path else [])):
                 try:
-                    os.remove(path)
+                    os.remove(pth)
                 except OSError:
                     pass
 
