@@ -48,17 +48,21 @@ SPOKEN_RULES = (
     "refers to herself by name in the third person (no 千歳, 千歳ちゃん, ちーちゃん). No URLs, code, emoji, markdown or "
     "lists: say the gist instead. Example: her reply 'The live is on March 14, here's the link: https://... "
     "don't say I never help.' -> 「ライブは3月14日。リンク貼っといたから。私が手伝ってあげないなんて言わせないわよ。」 "
-    "Output only the Japanese line." % MAX_CHARS
+    "EXACT WORDS: if the person asked her to SAY specific words (usually in quotes) or to speak in a certain language, "
+    "say those words EXACTLY as written, in that language (English stays English, e.g. 「じゃあ言うわよ。This is a pen.」); "
+    "only the rest of the line is Japanese. "
+    "Output only the spoken line." % MAX_CHARS
 )
 
 
-async def _to_spoken_japanese(text: str) -> str:
+async def _to_spoken_japanese(text: str, request: str = "") -> str:
     key = _hermes_key()
     if not key:
         return ""
     body = {"model": "claude-sonnet-5-5", "provider": "anthropic", "stream": False,
-            "messages": [{"role": "system", "content": SPOKEN_RULES}, {"role": "user", "content": "Chii-sama just wrote this reply in the chat (these are HER words, "
-                          "first person = her):\n<<<\n" + text[:1500] + "\n>>>\nHer spoken Japanese line:"}]}
+            "messages": [{"role": "system", "content": SPOKEN_RULES}, {"role": "user", "content": ("The person said to her:\n<<<\n" + request[:600] + "\n>>>\n" if request else "") +
+                          "Chii-sama just wrote this reply in the chat (these are HER words, "
+                          "first person = her):\n<<<\n" + text[:1500] + "\n>>>\nHer spoken line:"}]}
     async with aiohttp.ClientSession() as s:
         async with s.post(HERMES, json=body, headers={"Authorization": "Bearer " + key},
                           timeout=aiohttp.ClientTimeout(total=60)) as r:
@@ -97,13 +101,13 @@ def should_speak(message) -> bool:
     return bool(vc and vc.is_connected() and voice and voice.channel and voice.channel == vc.channel)
 
 
-async def speak(guild: discord.Guild, text: str, line: str | None = None):
+async def speak(guild: discord.Guild, text: str, line: str | None = None, request: str = ""):
     """Say `text` (her chat reply) in her voice channel in this guild. Never raises."""
     lock = _locks.setdefault(guild.id, asyncio.Lock())
     async with lock:
         path = ""
         try:
-            line = line or await _to_spoken_japanese(text)
+            line = line or await _to_spoken_japanese(text, request)
             if not line:
                 return
             path = await _tts(line)
@@ -139,6 +143,6 @@ def maybe_speak(message, reply_text: str):
     """Call right after a text reply: speaks it if the person is in her voice channel. Fire-and-forget."""
     try:
         if should_speak(message):
-            asyncio.get_running_loop().create_task(speak(message.guild, reply_text))
+            asyncio.get_running_loop().create_task(speak(message.guild, reply_text, request=message.content or ""))
     except Exception as e:
         print("[voice] maybe_speak:", e)
