@@ -19,6 +19,9 @@ import discord
 HERE = os.path.dirname(os.path.abspath(__file__))
 FISH_KEY = os.environ.get("FISH_API_KEY", "")
 FISH_VOICE = os.environ.get("FISH_VOICE_ID", "")
+# one private Fish voice per mood (cloned from clips of her in that mood); missing moods use the normal voice
+VOICES = {"normal": FISH_VOICE, "happy": os.environ.get("FISH_VOICE_HAPPY", ""),
+          "annoyed": os.environ.get("FISH_VOICE_ANNOYED", ""), "soft": os.environ.get("FISH_VOICE_SOFT", "")}
 FISH_MODEL = os.environ.get("FISH_MODEL", "s2.1-pro-free")
 HERMES = "http://127.0.0.1:8642/v1/chat/completions"
 MAX_CHARS = 140
@@ -51,7 +54,9 @@ SPOKEN_RULES = (
     "EXACT WORDS: if the person asked her to SAY specific words (usually in quotes) or to speak in a certain language, "
     "say those words EXACTLY as written, in that language (English stays English, e.g. 「じゃあ言うわよ。This is a pen.」); "
     "only the rest of the line is Japanese. "
-    "Output only the spoken line." % MAX_CHARS
+    "MOOD: also pick the mood her line is said in: normal (dry, smug, matter-of-fact), happy (pleased, excited, praised), "
+    "annoyed (complaining, scolding, exasperated) or soft (embarrassed, quiet, sincere). "
+    "Output exactly: <mood>|<spoken line>   e.g. happy|やった、私の勝ちね！" % MAX_CHARS
 )
 
 
@@ -69,17 +74,22 @@ async def _to_spoken_japanese(text: str, request: str = "") -> str:
             if r.status != 200:
                 return ""
             d = await r.json()
-    line = (d.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
+    out = (d.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
+    mood, line = "normal", out
+    m = re.match(r"\s*(normal|happy|annoyed|soft)\s*\|\s*(.+)", out, re.S)
+    if m:
+        mood, line = m.group(1), m.group(2)
     line = re.sub(r"https?://\S+|[`*_#>]", "", line).strip().strip("「」\"")
-    return line[:MAX_CHARS * 2]
+    return mood, line[:MAX_CHARS * 2]
 
 
-async def _tts(line: str) -> str:
+async def _tts(line: str, mood: str = "normal") -> str:
     """Fish Audio -> path of an mp3 file (caller deletes it), or '' on failure."""
-    if not (FISH_KEY and FISH_VOICE and line):
+    voice = VOICES.get(mood) or FISH_VOICE
+    if not (FISH_KEY and voice and line):
         return ""
     async with aiohttp.ClientSession() as s:
-        async with s.post("https://api.fish.audio/v1/tts", json={"text": line, "reference_id": FISH_VOICE, "format": "mp3"},
+        async with s.post("https://api.fish.audio/v1/tts", json={"text": line, "reference_id": voice, "format": "mp3"},
                           headers={"Authorization": "Bearer " + FISH_KEY, "model": FISH_MODEL},
                           timeout=aiohttp.ClientTimeout(total=90)) as r:
             if r.status != 200:
@@ -107,10 +117,12 @@ async def speak(guild: discord.Guild, text: str, line: str | None = None, reques
     async with lock:
         path = ""
         try:
-            line = line or await _to_spoken_japanese(text, request)
+            mood = "normal"
+            if not line:
+                mood, line = await _to_spoken_japanese(text, request)
             if not line:
                 return
-            path = await _tts(line)
+            path = await _tts(line, mood)
             vc = guild.voice_client
             if not path or not vc or not vc.is_connected():
                 return
@@ -128,7 +140,7 @@ async def speak(guild: discord.Guild, text: str, line: str | None = None, reques
             finally:
                 if was_muted and guild.voice_client and guild.voice_client.is_connected():
                     await guild.change_voice_state(channel=guild.voice_client.channel, self_mute=True, self_deaf=False)
-            print("[voice] said:", line)
+            print("[voice] said (%s):" % mood, line)
         except Exception as e:
             print("[voice] speak failed:", e)
         finally:
