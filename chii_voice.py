@@ -44,7 +44,9 @@ SPOKEN_RULES = (
     "Write ONE short, natural spoken line in casual Japanese (at most %d characters), keeping her attitude and the "
     "actual answer. Rules: she calls herself 私; only when she is being dramatic or showing off, このちー様. She NEVER "
     "refers to herself by name in the third person (no 千歳, 千歳ちゃん, ちーちゃん). No URLs, code, emoji, markdown or "
-    "lists: say the gist instead (e.g. 'リンク貼っといたから'). Output only the Japanese line." % MAX_CHARS
+    "lists: say the gist instead. Example: her reply 'The live is on March 14, here's the link: https://... "
+    "don't say I never help.' -> 「ライブは3月14日。リンク貼っといたから。私が手伝ってあげないなんて言わせないわよ。」 "
+    "Output only the Japanese line." % MAX_CHARS
 )
 
 
@@ -53,7 +55,8 @@ async def _to_spoken_japanese(text: str) -> str:
     if not key:
         return ""
     body = {"model": "claude-sonnet-5-5", "provider": "anthropic", "stream": False,
-            "messages": [{"role": "system", "content": SPOKEN_RULES}, {"role": "user", "content": text[:1500]}]}
+            "messages": [{"role": "system", "content": SPOKEN_RULES}, {"role": "user", "content": "Chii-sama just wrote this reply in the chat (these are HER words, "
+                          "first person = her):\n<<<\n" + text[:1500] + "\n>>>\nHer spoken Japanese line:"}]}
     async with aiohttp.ClientSession() as s:
         async with s.post(HERMES, json=body, headers={"Authorization": "Bearer " + key},
                           timeout=aiohttp.ClientTimeout(total=60)) as r:
