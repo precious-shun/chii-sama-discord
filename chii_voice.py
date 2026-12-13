@@ -1,0 +1,139 @@
+"""Chii-sama speaks her replies in voice chat (user, 2026-12-13).
+
+When she replies in text to someone who is in the same voice channel as her, she also SAYS the reply out loud:
+  reply text -> one short spoken Japanese line (Hermes; first person 私, or このちー様 when dramatic, never her own
+  name in the third person) -> Fish Audio TTS in her own private voice (FISH_VOICE_ID, free model s2.1-pro-free)
+  -> played in the voice channel.
+She never talks over music that is playing, and in MatchBox's channel (EgaoLyrics listening) she unmutes only
+while she is talking. Nothing is recorded.
+"""
+import asyncio
+import json
+import os
+import re
+import tempfile
+
+import aiohttp
+import discord
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FISH_KEY = os.environ.get("FISH_API_KEY", "")
+FISH_VOICE = os.environ.get("FISH_VOICE_ID", "")
+FISH_MODEL = os.environ.get("FISH_MODEL", "s2.1-pro-free")
+HERMES = "http://127.0.0.1:8642/v1/chat/completions"
+MAX_CHARS = 140
+
+_locks: dict[int, asyncio.Lock] = {}
+
+
+def _hermes_key():
+    try:
+        for ln in open(os.path.expanduser("~/.hermes/.env"), encoding="utf-8"):
+            if ln.startswith("API_SERVER_KEY="):
+                return ln.split("=", 1)[1].strip().strip("\"'")
+    except OSError:
+        pass
+    return ""
+
+
+SPOKEN_RULES = (
+    "You turn Chii-sama's chat reply into what she SAYS OUT LOUD in a Discord voice channel. Chii-sama is "
+    "Chitose Karasuma from Girlish Number: a cheeky, smug, easily-flattered voice actress who acts annoyed but cares. "
+    "The text is HER OWN reply (she wrote it, she posted any links, she did any actions): keep her point of view and "
+    "keep what she actually said; don't add new opinions or praise. "
+    "Write ONE short, natural spoken line in casual Japanese (at most %d characters), keeping her attitude and the "
+    "actual answer. Rules: she calls herself 私; only when she is being dramatic or showing off, このちー様. She NEVER "
+    "refers to herself by name in the third person (no 千歳, 千歳ちゃん, ちーちゃん). No URLs, code, emoji, markdown or "
+    "lists: say the gist instead (e.g. 'リンク貼っといたから'). Output only the Japanese line." % MAX_CHARS
+)
+
+
+async def _to_spoken_japanese(text: str) -> str:
+    key = _hermes_key()
+    if not key:
+        return ""
+    body = {"model": "claude-sonnet-5-5", "provider": "anthropic", "stream": False,
+            "messages": [{"role": "system", "content": SPOKEN_RULES}, {"role": "user", "content": text[:1500]}]}
+    async with aiohttp.ClientSession() as s:
+        async with s.post(HERMES, json=body, headers={"Authorization": "Bearer " + key},
+                          timeout=aiohttp.ClientTimeout(total=60)) as r:
+            if r.status != 200:
+                return ""
+            d = await r.json()
+    line = (d.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
+    line = re.sub(r"https?://\S+|[`*_#>]", "", line).strip().strip("「」\"")
+    return line[:MAX_CHARS * 2]
+
+
+async def _tts(line: str) -> str:
+    """Fish Audio -> path of an mp3 file (caller deletes it), or '' on failure."""
+    if not (FISH_KEY and FISH_VOICE and line):
+        return ""
+    async with aiohttp.ClientSession() as s:
+        async with s.post("https://api.fish.audio/v1/tts", json={"text": line, "reference_id": FISH_VOICE, "format": "mp3"},
+                          headers={"Authorization": "Bearer " + FISH_KEY, "model": FISH_MODEL},
+                          timeout=aiohttp.ClientTimeout(total=90)) as r:
+            if r.status != 200:
+                print("[voice] Fish TTS failed:", r.status, (await r.text())[:200])
+                return ""
+            data = await r.read()
+    fd, path = tempfile.mkstemp(prefix="chii-say-", suffix=".mp3")
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    return path
+
+
+def should_speak(message) -> bool:
+    g = message.guild
+    if not g or not FISH_KEY or not FISH_VOICE:
+        return False
+    vc = g.voice_client
+    voice = getattr(message.author, "voice", None)
+    return bool(vc and vc.is_connected() and voice and voice.channel and voice.channel == vc.channel)
+
+
+async def speak(guild: discord.Guild, text: str, line: str | None = None):
+    """Say `text` (her chat reply) in her voice channel in this guild. Never raises."""
+    lock = _locks.setdefault(guild.id, asyncio.Lock())
+    async with lock:
+        path = ""
+        try:
+            line = line or await _to_spoken_japanese(text)
+            if not line:
+                return
+            path = await _tts(line)
+            vc = guild.voice_client
+            if not path or not vc or not vc.is_connected():
+                return
+            if vc.is_playing():   # music (or something else) is playing: don't talk over it
+                return
+            me = guild.me.voice
+            was_muted = bool(me and me.self_mute)
+            if was_muted:          # EgaoLyrics keeps her muted while listening to MatchBox
+                await guild.change_voice_state(channel=vc.channel, self_mute=False, self_deaf=bool(me and me.self_deaf))
+            done = asyncio.get_running_loop().create_future()
+            src = discord.FFmpegOpusAudio(path)
+            vc.play(src, after=lambda e: done.get_loop().call_soon_threadsafe(lambda: done.done() or done.set_result(e)))
+            try:
+                await asyncio.wait_for(done, timeout=120)
+            finally:
+                if was_muted and guild.voice_client and guild.voice_client.is_connected():
+                    await guild.change_voice_state(channel=guild.voice_client.channel, self_mute=True, self_deaf=False)
+            print("[voice] said:", line)
+        except Exception as e:
+            print("[voice] speak failed:", e)
+        finally:
+            if path:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+
+def maybe_speak(message, reply_text: str):
+    """Call right after a text reply: speaks it if the person is in her voice channel. Fire-and-forget."""
+    try:
+        if should_speak(message):
+            asyncio.get_running_loop().create_task(speak(message.guild, reply_text))
+    except Exception as e:
+        print("[voice] maybe_speak:", e)

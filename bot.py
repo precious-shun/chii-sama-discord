@@ -7152,6 +7152,8 @@ Transcript:
                     sent = await message.reply(reply_text) if not is_followup else await message.channel.send(reply_text)
                     LAST_BOT_MESSAGE[message.channel.id] = (reply_text, sent.created_at.timestamp())
                     database.save_message(message.channel.id, bot.user.id, "Chii-sama", "assistant", reply_text)
+                    import chii_voice  # says the reply out loud if the person is in her voice channel
+                    chii_voice.maybe_speak(message, reply_text)
                 elif text.startswith("[direct]"):
                     reply_text = text[len("[direct]"):].strip() or "...huh? I've got nothing for that one."
                     if len(reply_text) > 1990:
@@ -7159,6 +7161,8 @@ Transcript:
                     sent = await message.reply(reply_text) if not is_followup else await message.channel.send(reply_text)
                     LAST_BOT_MESSAGE[message.channel.id] = (reply_text, sent.created_at.timestamp())
                     database.save_message(message.channel.id, bot.user.id, "Chii-sama", "assistant", reply_text)
+                    import chii_voice  # says the reply out loud if the person is in her voice channel
+                    chii_voice.maybe_speak(message, reply_text)
             except Exception as e:
                 print(f"[Gemini ERROR] {e}")
                 err_str = str(e)
