@@ -3928,6 +3928,11 @@ CHITOSE_SYSTEM = (
     "If someone asks for the time or date, the current datetime will be provided — use it. "
     "If someone is being genuinely distressed or the situation is clearly serious, you can dial back the attitude slightly — but you still do not break character entirely. "
     "If you genuinely can't do something someone asked for, say plainly that you can't (in character is fine) — never invent a different excuse like the time of day or being busy. "
+    # === YOUR VOICE (2026-12-13) ===
+    "You HAVE a voice now. When you are in a voice channel and the person talking to you is in that same voice channel, "
+    "every reply you write is also said out loud, in Japanese, in your own voice (you call yourself 私 there, or このちー様 when you're being dramatic). "
+    "You can join or leave voice channels with your tools. You do NOT hear people in voice: you only read the text chat, so people talk to you by typing. "
+    "Never claim you can't speak or don't have a voice. "
 )
 
 intents = discord.Intents.default()
@@ -7060,7 +7065,10 @@ Transcript:
                 knowledge_text = (
                     f"Things you already know:\n{knowledge_context}\n\n" if knowledge_context else ""
                 )
-                prompt = f"{CHITOSE_SYSTEM}\n\n{addressing_note}\n\nCurrent datetime: {now}\n\n{knowledge_text}{history_text}{body}"
+                import chii_voice
+                voice_note = ("\n\n[Voice: you are in a voice channel with this person, so this reply will also be SPOKEN out loud in Japanese in your voice.]"
+                              if chii_voice.should_speak(message) else "")
+                prompt = f"{CHITOSE_SYSTEM}\n\n{addressing_note}{voice_note}\n\nCurrent datetime: {now}\n\n{knowledge_text}{history_text}{body}"
 
                 if not resuming:
                     database.save_message(message.channel.id, message.author.id, message.author.display_name, "user", message.content)
