@@ -1577,8 +1577,13 @@ CHIISAMA_TOOLS = Tool(function_declarations=[
             "or VC. channel_name can be partial and ignores emoji/separators "
             "('position zero' finds '🎤・position-zero'); leave it empty to "
             "join the voice channel the requester is in. You join deafened: "
-            "you can't hear or understand anyone's voice and can't talk in "
-            "voice, so keep chatting in text and never pretend to listen. "
+            "you can't hear or understand anyone's voice, so never pretend to "
+            "listen. But you CAN talk: while you're in voice, every text reply "
+            "you give to someone sitting in your voice channel is automatically "
+            "said out loud in your own voice (as one short spoken Japanese line). "
+            "So when asked to speak / say something / introduce yourself in VC, "
+            "join (if you aren't there yet) and then just write what you'd say as "
+            "your reply. The tool result tells you if your voice is unavailable. "
             "Report the result honestly, including the exact reason if it failed."
         ),
         parameters={
@@ -3529,6 +3534,25 @@ def _clear_music_queue(guild_id: int) -> None:
         pass
 
 
+def _voice_speaking_note(member, ch) -> str:
+    """Tells the model, truthfully, whether its text replies will be spoken aloud in `ch`
+    (chii_voice speaks replies to people sitting in her voice channel)."""
+    try:
+        import chii_voice
+        ready = bool(chii_voice.FISH_KEY and chii_voice.FISH_VOICE)
+    except Exception:
+        ready = False
+    if not ready:
+        return ("My speaking voice isn't set up right now (no TTS voice configured), so I can't talk "
+                "out loud; say so honestly if asked.")
+    mine = _member_voice_channel(member)
+    if mine is not None and getattr(mine, "id", None) == getattr(ch, "id", None):
+        return ("I CAN talk: my text reply to them is said out loud here automatically, as one short "
+                "Japanese line in my own voice. If they asked me to speak, just write what to say as my reply.")
+    return ("I can talk out loud here, but only my replies to people who are sitting in this voice "
+            "channel get spoken; the requester isn't in it.")
+
+
 async def _join_voice(guild, member, channel_name: str, is_admin: bool) -> str:
     """Connects (or moves) her voice connection in this guild. Empty channel_name =
     the requester's current voice channel. Returns a short result for the model."""
@@ -3552,7 +3576,7 @@ async def _join_voice(guild, member, channel_name: str, is_admin: bool) -> str:
     vc = guild.voice_client
     if vc is not None and vc.is_connected() and vc.channel is not None:
         if vc.channel.id == ch.id:
-            return f"Already in {ch.name}."
+            return f"Already in {ch.name}. " + _voice_speaking_note(member, ch)
         mine = _member_voice_channel(member)
         in_my_channel = mine is not None and mine.id == vc.channel.id
         busy = vc.is_playing() or _humans_in_voice(vc.channel) > 0
@@ -3565,7 +3589,7 @@ async def _join_voice(guild, member, channel_name: str, is_admin: bool) -> str:
         if vc is not None and vc.is_connected():
             old = vc.channel.name if vc.channel else "?"
             await vc.move_to(ch)
-            return f"Moved from {old} to {ch.name}."
+            return f"Moved from {old} to {ch.name}. " + _voice_speaking_note(member, ch)
         if vc is not None:  # stale, half-dead client blocks a new connect
             try:
                 await vc.disconnect(force=True)
@@ -3573,6 +3597,7 @@ async def _join_voice(guild, member, channel_name: str, is_admin: bool) -> str:
                 pass
         await ch.connect(timeout=20, reconnect=True, self_deaf=True)
         return (f"Joined {ch.name}. I'm deafened: I can't hear anyone in voice, only read text. "
+                + _voice_speaking_note(member, ch) + " "
                 f"I leave by myself ~2 minutes after everyone else has left.")
     except asyncio.TimeoutError:
         return f"Timed out connecting to {ch.name} (voice server/UDP problem). Try again later."
@@ -6806,6 +6831,10 @@ Transcript:
                     "chit-chat or a hypothetical), call log_capability_gap with a short summary "
                     "and a note on how it might be improved later — then tell them you don't "
                     "know how to do that yet, but you're taking notes.\n"
+                    "You can talk out loud in voice: when someone in your voice channel asks you to speak, "
+                    "say something or introduce yourself there, call join_voice_channel if you aren't in "
+                    "their channel yet, then simply write what you'd say as your reply; it gets spoken "
+                    "automatically (you still can't hear anyone). That's not a missing feature.\n"
                     "When a tool fails, don't just report it and stop. Read the exact error, work out the cause "
                     "(inspect_code if you may use it; don't guess), and try another way with your own tools. If "
                     "only a code change can fix it, call log_capability_gap with the exact error and the cause "
