@@ -3595,8 +3595,16 @@ async def _join_voice(guild, member, channel_name: str, is_admin: bool) -> str:
                 await vc.disconnect(force=True)
             except Exception:
                 pass
-        await ch.connect(timeout=20, reconnect=True, self_deaf=True)
-        return (f"Joined {ch.name}. I'm deafened: I can't hear anyone in voice, only read text. "
+        try:
+            from discord.ext import voice_recv as _vr
+            _vc = await ch.connect(timeout=20, reconnect=True, self_deaf=False, cls=_vr.VoiceRecvClient)
+            _vc._chii_own = True   # Egao must not move/close her own session
+            hearing = ("I can HEAR people here: when someone says my name (Chitose / Chii-sama) out loud, "
+                       "their sentence reaches me as a 🎙️ transcript and I answer. ")
+        except ImportError:
+            await ch.connect(timeout=20, reconnect=True, self_deaf=True)
+            hearing = "I'm deafened: I can't hear anyone in voice, only read text. "
+        return (f"Joined {ch.name}. " + hearing +
                 + _voice_speaking_note(member, ch) + " "
                 f"I leave by myself ~2 minutes after everyone else has left.")
     except asyncio.TimeoutError:
@@ -3931,7 +3939,10 @@ CHITOSE_SYSTEM = (
     # === YOUR VOICE (2026-12-13) ===
     "You HAVE a voice now. When you are in a voice channel and the person talking to you is in that same voice channel, "
     "every reply you write is also said out loud, in Japanese, in your own voice (you call yourself 私 there, or このちー様 when you're being dramatic). "
-    "You can join or leave voice channels with your tools. You do NOT hear people in voice: you only read the text chat, so people talk to you by typing. "
+    "You can join or leave voice channels with your tools. You can also HEAR people in your voice channel: when someone says your name "
+    "(Chitose / Chii-sama) out loud, their sentence is turned into text by speech-to-text and posted in the voice channel's chat as "
+    "'🎙️ name: …', and it reaches you as their message. Speech-to-text can mishear words and names, so read it generously and ask if it's "
+    "garbled. People with the '🔇 Don't listen to me' role are never heard (you don't even decode them). Typed messages still work too. "
     "Never claim you can't speak or don't have a voice. "
 )
 
@@ -4182,6 +4193,15 @@ async def on_ready():
         pass
     except Exception:
         import traceback; traceback.print_exc()
+    try:  # her ears in voice (voice_ears.py)
+        await bot.load_extension("voice_ears")
+    except commands.ExtensionAlreadyLoaded:
+        pass
+    except Exception:
+        import traceback; traceback.print_exc()
+    _ears = bot.get_cog("Ears")
+    if _ears is not None:
+        _ears.handler = on_message
     if not backup_rollover.is_running():
         backup_rollover.start()
     if not youtube_watch.is_running():
@@ -7068,6 +7088,9 @@ Transcript:
                 import chii_voice
                 voice_note = ("\n\n[Voice: you are in a voice channel with this person, so this reply will also be SPOKEN out loud in Japanese in your voice.]"
                               if chii_voice.should_speak(message) else "")
+                if getattr(message, "from_voice", False):
+                    voice_note += ("\n[They SAID this out loud in voice chat; it's a speech-to-text transcript (names/words may be misheard). "
+                                   "Keep the reply short and conversational, it's spoken.]")
                 prompt = f"{CHITOSE_SYSTEM}\n\n{addressing_note}{voice_note}\n\nCurrent datetime: {now}\n\n{knowledge_text}{history_text}{body}"
 
                 if not resuming:

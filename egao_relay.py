@@ -247,13 +247,18 @@ class EgaoRelay(commands.Cog):
             return
         ch = self._matchbox_channel()
         vc = g.voice_client
+        own = bool(vc and getattr(vc, "_chii_own", False))   # her own session (music/talk/ears)
         if ch is None:
-            if vc and isinstance(vc, voice_listen.VoiceRecvClient):
+            if vc and isinstance(vc, voice_listen.VoiceRecvClient) and not own:
                 await vc.disconnect(force=True)
+            return
+        if own and vc.channel == ch and not getattr(vc, "_egao_watch", False):
+            voice_listen.watch(vc, MATCHBOX_USER_ID, self._packet)   # same room: watch MatchBox on her session
+            vc._egao_watch = True
             return
         if vc and vc.channel == ch and isinstance(vc, voice_listen.VoiceRecvClient) and vc.is_listening():
             return
-        if vc and not isinstance(vc, voice_listen.VoiceRecvClient):
+        if vc and (own or not isinstance(vc, voice_listen.VoiceRecvClient)):
             log.info("Egao: Chii-sama's own music is using voice here; song starts will be estimated")
             return
         if vc:
@@ -273,7 +278,7 @@ class EgaoRelay(commands.Cog):
             await self._stop()
             vc = member.guild.voice_client
             import voice_listen
-            if vc and isinstance(vc, voice_listen.VoiceRecvClient):
+            if vc and isinstance(vc, voice_listen.VoiceRecvClient) and not getattr(vc, "_chii_own", False):
                 await vc.disconnect(force=True)
         elif after.channel is not None and after.channel != before.channel:
             await self.follow_matchbox()

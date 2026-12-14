@@ -36,7 +36,8 @@ class NullSink(voice_recv.AudioSink):
 def watch(vc, user_id, on_packet):
     """Start receiving on vc and call on_packet(time.monotonic()) for every RTP packet sent by user_id."""
     user_id = int(user_id)
-    vc.listen(NullSink())
+    if not vc.is_listening():   # voice_ears may already be listening with its own sink: keep it
+        vc.listen(NullSink())
     reader = vc._reader
     original = reader.callback
 
